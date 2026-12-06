@@ -389,8 +389,8 @@ class DirectPeeringSessionForm(PeeringManagerModelForm):
     def clean(self):
         cleaned_data = super().clean()
 
-        # Invalid IP address, let the field validator handle it
-        if "ip_address" not in cleaned_data:
+        # Invalid IP address or routing policies, let the field validators handle it
+        if any(f not in cleaned_data for f in ("ip_address", "import_routing_policies", "export_routing_policies")):
             return
 
         ip_dst: IPv6Interface | IPv4Interface = cleaned_data["ip_address"]
@@ -790,6 +790,10 @@ class InternetExchangePeeringSessionForm(PeeringManagerModelForm):
 
     def clean(self):
         cleaned_data = super().clean()
+
+        # Invalid IP address or routing policies, let the field validators handle it
+        if any(f not in cleaned_data for f in ("ip_address", "import_routing_policies", "export_routing_policies")):
+            return
 
         # Make sure that routing policies are compatible (address family)
         for policy in cleaned_data["import_routing_policies"] | cleaned_data["export_routing_policies"]:

@@ -2,11 +2,11 @@ import ipaddress
 
 from django.test import TestCase
 
-from bgp.models import Relationship
+from bgp.models import Relationship, RoutingPolicy
 from net.models import Connection
 from peeringdb.models import InternetExchange as PeeringDBIX
 from peeringdb.models import IXLan, IXLanPrefix, Network, NetworkIXLan, Organization
-from utils.testing import ViewTestCases
+from utils.testing import ViewTestCases, post_data
 
 from ..enums import BGPSessionStatus, PeeringRequestStatus, PeeringRequestType
 from ..models import *
@@ -338,6 +338,14 @@ class InternetExchangePeeringSessionTestCase(ViewTestCases.PrimaryObjectViewTest
             "enabled": False,
             "comments": "New comments",
         }
+
+    def test_create_object_with_invalid_ip_address(self):
+        self.add_permissions("add")
+        policy = RoutingPolicy.objects.create(name="Policy", slug="policy")
+        data = {**self.form_data, "ip_address": "not-an-ip", "import_routing_policies": [policy.pk]}
+        response = self.client.post(self._get_url("add"), post_data(data))
+        self.assertHttpStatus(response, 200)
+        self.assertIn("ip_address", response.context["form"].errors)
 
 
 class PeeringRequestTestCase(ViewTestCases.PrimaryObjectViewTestCase):

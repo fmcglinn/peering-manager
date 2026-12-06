@@ -70,6 +70,19 @@ class DirectPeeringSessionTest(TestCase):
         self.assertFalse(test.is_valid())
         self.assertIn("address families mismatch", str(test.errors))
 
+    def test_direct_peering_session_form_invalid_routing_policy(self):
+        test = DirectPeeringSessionForm(
+            data={
+                "local_autonomous_system": self.local_autonomous_system.pk,
+                "autonomous_system": self.autonomous_system.pk,
+                "relationship": self.relationship.pk,
+                "ip_address": "2001:db8::1",
+                "import_routing_policies": [0],
+            }
+        )
+        self.assertFalse(test.is_valid())
+        self.assertIn("import_routing_policies", test.errors)
+
 
 class InternetExchangeTest(TestCase):
     def setUp(self):
@@ -112,6 +125,33 @@ class InternetExchangePeeringSessionTest(TestCase):
         )
         self.assertTrue(test.is_valid())
         self.assertTrue(test.save())
+
+    def _policy_data(self):
+        policy = RoutingPolicy.objects.create(name="IPv4", slug="ipv4", address_family=IPFamily.IPV4)
+        return {
+            "autonomous_system": self.autonomous_system.pk,
+            "ixp_connection": self.ixp_connection.pk,
+            "import_routing_policies": [policy.pk],
+        }
+
+    def test_internet_exchange_peering_session_form_address_family_mismatch(self):
+        data = self._policy_data()
+        self.assertTrue(InternetExchangePeeringSessionForm(data={**data, "ip_address": "192.0.2.1"}).is_valid())
+        test = InternetExchangePeeringSessionForm(data={**data, "ip_address": "2001:db8::2"})
+        self.assertFalse(test.is_valid())
+        self.assertIn("address families mismatch", str(test.errors))
+
+    def test_internet_exchange_peering_session_form_invalid_ip_address(self):
+        test = InternetExchangePeeringSessionForm(data={**self._policy_data(), "ip_address": "not-an-ip"})
+        self.assertFalse(test.is_valid())
+        self.assertIn("ip_address", test.errors)
+
+    def test_internet_exchange_peering_session_form_invalid_routing_policy(self):
+        test = InternetExchangePeeringSessionForm(
+            data={**self._policy_data(), "ip_address": "192.0.2.1", "export_routing_policies": [0]}
+        )
+        self.assertFalse(test.is_valid())
+        self.assertIn("export_routing_policies", test.errors)
 
 
 class PeeringRequestTest(TestCase):
