@@ -1,0 +1,210 @@
+---
+# Fork only. Once a group branch's pull request here is merged and carries
+# the `upstream` label, checks the branch and posts a link that opens the
+# upstream pull request, filled in. A person clicks it. See .github/FORK.md.
+#
+# The workflow holds no token that can reach upstream and sends nothing
+# there. The pull request is created in the browser, by whoever clicks.
+#
+# The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
+# set (for example `owner/name`), so it stays inert anywhere else.
+#
+# `pull_request_target` runs this file from `main`. Nothing from the pull
+# request is checked out or executed: the job only reads git history and the
+# pull request's text. Values that come from the pull request reach the shell
+# through `env:`, never by interpolation into a script.
+#
+# Only `run:` steps with the runner's own git and gh: no actions to pin.
+name: Fork upstream PR
+
+on:
+  pull_request_target:
+    types:
+      - closed
+      - labeled
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the merged pull request in this fork to offer upstream
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  offer:
+    # Merged, labelled `upstream`, head branch `up/*` in this repository, and
+    # the event is the merge itself or the `upstream` label being added.
+    # Everything is checked again in the script from the API.
+    if: >-
+      vars.FORK_UPSTREAM_REPO != '' && (
+        github.event_name == 'workflow_dispatch' || (
+          github.event.pull_request.merged == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.event.pull_request.head.ref, 'up/') &&
+          contains(github.event.pull_request.labels.*.name, 'upstream') &&
+          (github.event.action == 'closed' || github.event.label.name == 'upstream')
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To comment the link on the pull request.
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
+      UPSTREAM_REPO: ${{ vars.FORK_UPSTREAM_REPO }}
+      BASE: main
+      LABEL: upstream
+      # A link longer than this leaves the description out, to be pasted.
+      # GitHub's limit is not documented and covers the request's headers
+      # too, so this is kept well under what was seen to work.
+      MAX_LINK: "4000"
+    steps:
+      - name: Check the branch and post the link
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          repo=$GITHUB_REPOSITORY
+          owner=$GITHUB_REPOSITORY_OWNER
+          summary() { printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
+          stop() {
+            summary "**Refused:** $*"
+            printf '::error::%s\n' "$*"
+            exit 1
+          }
+
+          [[ $PR_NUMBER =~ ^[0-9]+$ ]] || stop "Not a pull request number."
+
+          gh pr view "$PR_NUMBER" --repo "$repo" \
+            --json number,state,baseRefName,headRefName,headRefOid \
+            --json isCrossRepository,labels,title,body \
+            >"$RUNNER_TEMP/pr.json"
+          field() { jq -r "$1" "$RUNNER_TEMP/pr.json"; }
+
+          head_ref=$(field .headRefName)
+          head_sha=$(field .headRefOid)
+
+          [ "$(field .state)" = MERGED ] ||
+            stop "Pull request #$PR_NUMBER is not merged."
+          [ "$(field .baseRefName)" = "$BASE" ] ||
+            stop "Pull request #$PR_NUMBER was not merged into $BASE."
+          [ "$(field .isCrossRepository)" = false ] ||
+            stop "The head branch is not in this repository."
+          [[ $head_ref =~ ^up/[A-Za-z0-9._/-]+$ ]] ||
+            stop "The head branch is not an up/ branch."
+          [[ $head_sha =~ ^[0-9a-f]{40}$ ]] || stop "Unexpected head commit id."
+          jq -e --arg label "$LABEL" 'any(.labels[]; .name == $label)' \
+            "$RUNNER_TEMP/pr.json" >/dev/null ||
+            stop "Pull request #$PR_NUMBER does not carry the $LABEL label."
+
+          git init --quiet work
+          cd work
+          git fetch --quiet "https://github.com/$repo.git" \
+            "refs/heads/$head_ref:refs/remotes/fork/head" ||
+            stop "Cannot fetch $head_ref. Has the branch been deleted?"
+          git fetch --quiet "https://github.com/$UPSTREAM_REPO.git" \
+            "refs/heads/main:refs/remotes/upstream/main"
+
+          # Only the commits that were reviewed and merged here may go.
+          [ "$(git rev-parse fork/head)" = "$head_sha" ] ||
+            stop "$head_ref has moved since pull request #$PR_NUMBER was" \
+              "merged. Review the new commits here first."
+
+          range=upstream/main..fork/head
+          [ "$(git rev-list --count "$range")" -gt 0 ] ||
+            stop "$head_ref has no commits that upstream lacks."
+          # A merge commit means the branch was cut from this fork's main, or
+          # had main merged into it, and carries fork-only history.
+          [ "$(git rev-list --count --merges "$range")" = 0 ] ||
+            stop "$head_ref contains merge commits. Rebuild it on upstream main."
+
+          # Would merging it upstream change anything, and does it apply?
+          if ! tree=$(git merge-tree --write-tree upstream/main fork/head); then
+            stop "$head_ref conflicts with upstream main. Rebase it and" \
+              "review it here again."
+          fi
+          [ "$tree" != "$(git rev-parse 'upstream/main^{tree}')" ] ||
+            stop "Everything on $head_ref is already upstream."
+
+          # One upstream pull request per branch, whatever its state. The API
+          # filters on the head as `owner:branch`.
+          earlier=$(gh api --method GET "repos/$UPSTREAM_REPO/pulls" \
+            -f state=all -f per_page=100 -f head="$owner:$head_ref" \
+            --jq '[.[] | "#\(.number) (\(.state))"] | join(", ")')
+          [ -z "$earlier" ] ||
+            stop "Upstream already has a pull request from $head_ref: $earlier."
+
+          title=$(field .title)
+          [ -n "$title" ] || stop "The pull request has no title."
+          field '.body // ""' >"$RUNNER_TEMP/body.md"
+
+          # The disclosure must be visible: a line inside an HTML comment
+          # does not count.
+          perl -0777 -pe 's/<!--.*?-->//gs' "$RUNNER_TEMP/body.md" \
+            >"$RUNNER_TEMP/visible.md"
+          grep -Eq '^AI disclosure:[[:space:]]*[^[:space:]]' \
+            "$RUNNER_TEMP/visible.md" ||
+            stop "The description needs a visible line starting" \
+              "'AI disclosure:' followed by the disclosure."
+
+          # Commits stay free of tool attribution; disclosure lives in the
+          # text. Search a file: `grep -q` in a pipeline can end `git log`
+          # early and hide a match.
+          git log --format=%B "$range" >"$RUNNER_TEMP/messages.txt"
+          if grep -Eiq '^[[:space:]]*(co-authored-by|assisted-by):|generated with' \
+            "$RUNNER_TEMP/messages.txt"; then
+            stop "A commit on $head_ref carries an attribution trailer."
+          fi
+
+          # The link opens upstream's "Open a pull request" page with the
+          # title and description filled in. Everything is percent-encoded.
+          enc_title=$(jq -rn --arg v "$title" '$v | @uri')
+          enc_body=$(jq -rRs 'sub("[\r\n]+$"; "") | @uri' "$RUNNER_TEMP/body.md")
+          # Nothing that could end a Markdown link or start a new query
+          # parameter may be left unencoded, whatever jq version runs this.
+          [[ $enc_title$enc_body =~ ^[A-Za-z0-9%._~-]*$ ]] ||
+            stop "The title or description could not be encoded safely."
+          short_link="https://github.com/$UPSTREAM_REPO/compare/main...$owner:$head_ref"
+          short_link="$short_link?quick_pull=1&title=$enc_title"
+          link="$short_link&body=$enc_body"
+          with_body=yes
+          if [ "${#link}" -gt "$MAX_LINK" ]; then
+            link=$short_link
+            with_body=no
+          fi
+
+          {
+            echo "Checked at \`$head_sha\`: ready to offer upstream."
+            echo
+            echo "**[Open the pull request on $UPSTREAM_REPO]($link)**"
+            echo
+            if [ "$with_body" = yes ]; then
+              echo "The link carries the title and description as they are" \
+                "now. If either changes, run the workflow again for a new link."
+              echo
+              echo "If it shows an error page, use" \
+                "[this link with the title only]($short_link) and paste the" \
+                "description from this pull request."
+            else
+              echo "The description is too long for a link. The link carries" \
+                "the title only: paste the description from this pull request."
+            fi
+            echo
+            echo "Before creating it, check that the page shows" \
+              "\`$owner:$head_ref\` and these commits. If it shows any" \
+              "others, do not create it:"
+            echo
+            echo '~~~text'
+            git log --reverse --format='%h %s' "$range"
+            echo '~~~'
+          } >"$RUNNER_TEMP/comment.md"
+
+          gh pr comment "$PR_NUMBER" --repo "$repo" \
+            --body-file "$RUNNER_TEMP/comment.md"
+
+          cat "$RUNNER_TEMP/comment.md" >>"$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,250 @@
+---
+# Fork only. Brings new upstream commits into this fork's `main` through a
+# pull request. See .github/FORK.md.
+#
+# The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
+# set (for example `owner/name`), so it stays inert anywhere else.
+#
+# Only `run:` steps with the runner's own git and gh: no actions to pin.
+name: Fork sync
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+# The built-in token is not used. Everything goes through SYNC_TOKEN, which
+# lives in the `fork-sync` environment and is released to `main` only.
+permissions: {}
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: vars.FORK_UPSTREAM_REPO != ''
+    runs-on: ubuntu-latest
+    environment: fork-sync
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+      UPSTREAM_REPO: ${{ vars.FORK_UPSTREAM_REPO }}
+      BASE: main
+      # The run fails once `main` has been behind upstream for this long
+      # while a sync pull request was already open.
+      STALL_DAYS: "3"
+      BOT_NAME: github-actions[bot]
+      BOT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+    steps:
+      - name: Sync upstream into the fork
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          repo=$GITHUB_REPOSITORY
+          summary() { printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
+          stop() {
+            summary "**Needs attention:** $*"
+            printf '::error::%s\n' "$*"
+            exit 1
+          }
+
+          [ -n "${GH_TOKEN:-}" ] ||
+            stop "SYNC_TOKEN is not set in the fork-sync environment."
+
+          git config --global credential.https://github.com.helper \
+            '!gh auth git-credential'
+          git config --global advice.detachedHead false
+
+          git clone --quiet "https://github.com/$repo.git" work
+          cd work
+          git remote add upstream "https://github.com/$UPSTREAM_REPO.git"
+          git fetch --quiet upstream "refs/heads/main:refs/remotes/upstream/main"
+
+          tip=$(git rev-parse upstream/main)
+          short=$(git rev-parse --short=8 upstream/main)
+          base_sha=$(git rev-parse "origin/$BASE")
+
+          # Each sync pull request records what this workflow pushed, in a
+          # comment at the end of its description:
+          #   <!-- fork-sync: tip=<sha> base=<sha> state=<clean|conflict> -->
+          # A branch whose tip differs from the recorded one was changed by a
+          # person and is never replaced or deleted here.
+          recorded() {
+            tr -d '\r' |
+              sed -n "s/^<!-- fork-sync:.* $1=\\([0-9a-z]*\\) .*-->\$/\\1/p" |
+              tail -n 1
+          }
+
+          # Sync pull requests from this repository only. A pull request from
+          # someone else's fork can use the same branch name.
+          sync_prs() {
+            gh pr list --repo "$repo" --state "$1" --base "$BASE" --limit 200 \
+              --json number,headRefName,isCrossRepository,body \
+              --jq '[.[] | select(.isCrossRepository == false)
+                | select(.headRefName | startswith("sync/upstream-"))]' \
+              </dev/null
+          }
+          open_prs=$(sync_prs open)
+
+          # 1. Remove sync branches that are finished: no open pull request,
+          #    and either merged, an upstream commit, or untouched since this
+          #    workflow pushed them.
+          git for-each-ref --format='%(refname:lstrip=3)' \
+            'refs/remotes/origin/sync/upstream-*' >"$RUNNER_TEMP/branches"
+          while IFS= read -r branch; do
+            if jq -e --arg b "$branch" 'any(.[]; .headRefName == $b)' \
+              <<<"$open_prs" >/dev/null; then
+              continue
+            fi
+            at=$(git rev-parse "origin/$branch")
+            finished=no
+            if git merge-base --is-ancestor "$at" "origin/$BASE" ||
+              git merge-base --is-ancestor "$at" upstream/main; then
+              finished=yes
+            else
+              last_body=$(gh pr list --repo "$repo" --state all --head "$branch" \
+                --limit 200 --json number,isCrossRepository,body \
+                --jq '[.[] | select(.isCrossRepository == false)]
+                  | sort_by(.number) | last | .body // ""' </dev/null)
+              if [ "$(recorded tip <<<"$last_body")" = "$at" ]; then
+                finished=yes
+              fi
+            fi
+            if [ "$finished" = yes ]; then
+              echo "Deleting finished sync branch $branch"
+              git push --quiet origin --delete "$branch" </dev/null
+            else
+              summary "Left \`$branch\` alone: it has commits made by hand and no open pull request."
+            fi
+          done <"$RUNNER_TEMP/branches"
+
+          # 2. Nothing new upstream.
+          if git merge-base --is-ancestor "$tip" "origin/$BASE"; then
+            summary "Up to date with upstream \`$short\`."
+            exit 0
+          fi
+
+          # 3. A sync pull request is already open: keep it, replace it, or
+          #    leave it to the person working on it.
+          had_open=no
+          reuse=no
+          existing=$(jq -c 'sort_by(.number) | last // empty' <<<"$open_prs")
+          if [ -n "$existing" ]; then
+            had_open=yes
+            number=$(jq -r .number <<<"$existing")
+            branch=$(jq -r .headRefName <<<"$existing")
+            body=$(jq -r '.body // ""' <<<"$existing")
+            at=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch") ||
+              stop "Sync pull request #$number has no head branch."
+            by_hand=yes
+            [ "$(recorded tip <<<"$body")" = "$at" ] && by_hand=no
+
+            if git merge-base --is-ancestor "$tip" "$at" &&
+              { [ "$by_hand" = yes ] ||
+                [ "$(recorded base <<<"$body")" = "$base_sha" ]; }; then
+              # It already carries upstream's tip, and if this workflow built
+              # it, it was built on the current `main`.
+              reuse=yes
+              state=$(recorded state <<<"$body")
+            elif [ "$by_hand" = no ]; then
+              gh pr close "$number" --repo "$repo" \
+                --comment "Superseded: upstream or $BASE has moved on."
+              git push --quiet origin --delete "$branch"
+            else
+              stop "Sync pull request #$number has commits made by hand and" \
+                "upstream has moved on. Finish and merge it, then run this" \
+                "workflow again."
+            fi
+          fi
+
+          # 4. Build the branch and open the pull request.
+          if [ "$reuse" = no ]; then
+            by_hand=no
+            branch="sync/upstream-$short"
+            if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+              stop "Branch $branch exists with commits made by hand and no" \
+                "open pull request. Open one from it, or delete it."
+            fi
+            git checkout --quiet --detach "origin/$BASE"
+            state=clean
+            if git merge-base --is-ancestor "origin/$BASE" "$tip"; then
+              # The fork has nothing of its own: upstream's tip is the result.
+              at=$tip
+            elif git -c user.name="$BOT_NAME" -c user.email="$BOT_EMAIL" \
+              merge --quiet --no-ff --no-edit \
+              -m "Merge upstream main ($short) into $BASE" "$tip"; then
+              # Push the merge itself, so the checks test the merged result.
+              at=$(git rev-parse HEAD)
+            else
+              git merge --abort
+              state=conflict
+              at=$tip
+            fi
+            git push --quiet origin "$at:refs/heads/$branch"
+
+            # Commit subjects go in a code block: text there creates no
+            # mentions and no issue links.
+            git log --format='%h %s' "origin/$BASE..$tip" >"$RUNNER_TEMP/commits"
+            total=$(wc -l <"$RUNNER_TEMP/commits" | tr -d ' ')
+            {
+              echo "Upstream \`$UPSTREAM_REPO\` main at \`$short\`, $total new commits."
+              echo
+              echo '~~~text'
+              head -n 100 "$RUNNER_TEMP/commits"
+              [ "$total" -le 100 ] || echo "... and $((total - 100)) more"
+              echo '~~~'
+              echo
+              echo "<!-- fork-sync: tip=$at base=$base_sha state=$state -->"
+            } >"$RUNNER_TEMP/body.md"
+
+            url=$(gh pr create --repo "$repo" --base "$BASE" --head "$branch" \
+              --title "Sync upstream main ($short)" \
+              --body-file "$RUNNER_TEMP/body.md")
+            number=${url##*/}
+            summary "Opened $url"
+          fi
+
+          # 5. Merge without a person only when it is safe to. Every other
+          #    case fails the run, each day, until someone has dealt with it.
+          if [ "$by_hand" = yes ]; then
+            stop "Sync pull request #$number has commits made by hand." \
+              "Merge it by hand when it is ready."
+          fi
+          if [ "$state" != clean ]; then
+            stop "Upstream $short conflicts with $BASE. Fetch $branch, merge" \
+              "$BASE into it, resolve, push, and merge pull request #$number."
+          fi
+          base_point=$(git merge-base "origin/$BASE" "$tip")
+          if ! git diff --quiet "$base_point" "$tip" -- .github; then
+            stop "Upstream $short changes files under .github/. Read them" \
+              "and merge pull request #$number by hand."
+          fi
+          # Auto-merge only waits for checks that are required. Without any,
+          # it could merge at once, so refuse to ask for it.
+          required=$(gh api "repos/$repo/rules/branches/$BASE" --jq '[.[]
+            | select(.type == "required_status_checks")
+            | .parameters.required_status_checks[]?] | length')
+          if [ "$required" = 0 ]; then
+            stop "$BASE has no required status checks. Merge pull request" \
+              "#$number by hand."
+          fi
+          auto=$(gh pr view "$number" --repo "$repo" --json autoMergeRequest \
+            --jq '.autoMergeRequest != null')
+          if [ "$auto" != true ]; then
+            gh pr merge "$number" --repo "$repo" --auto --merge
+          fi
+          summary "Pull request #$number merges itself when the required checks pass."
+
+          # 6. Auto-merge that never completes must not go unnoticed. Measure
+          #    from the oldest upstream commit still missing from `main`, so
+          #    replacing the pull request does not reset the clock.
+          if [ "$had_open" = yes ]; then
+            dates=$(git log --reverse --format=%ct "origin/$BASE..$tip")
+            oldest=${dates%%$'\n'*}
+            age_days=$((($(date +%s) - oldest) / 86400))
+            if [ "$age_days" -ge "$STALL_DAYS" ]; then
+              stop "$BASE has been behind upstream for $age_days days and" \
+                "pull request #$number has not merged. Look at its checks."
+            fi
+          fi
