@@ -28,9 +28,14 @@ conflict on them.
 3. Review and merge it (merge commit).
 4. Add the `upstream` label when it should be sent. Before or after merging
    both work.
-5. `Fork upstream PR` checks the branch and waits for approval. Read the job
-   summary, which shows the commits, title and description that will be sent,
-   then approve. It opens the upstream pull request and comments the link here.
+5. `Fork upstream PR` checks the branch and comments a link on the pull
+   request. The link opens upstream's "Open a pull request" page with the
+   title and description filled in.
+6. Click the link, check the commits shown match the ones in the comment, and
+   create the pull request.
+
+The workflow sends nothing upstream and holds no token that could. The pull
+request is created in the browser, by you.
 
 The workflow refuses when:
 
@@ -41,19 +46,20 @@ The workflow refuses when:
 - the disclosure line is missing, empty, or hidden in an HTML comment
 - a commit carries a `Co-authored-by:` or `Assisted-by:` trailer, or the
   words "generated with"
-- the branch, title, description or label changed while the run waited for
-  approval
 
 If the label does not start the workflow, run it by hand from the Actions tab
 with the pull request number.
 
-### Approving
+### Using the link
 
-The approval releases a token that can write to every public repository the
-account can write to. Before approving, check that the run is for the
-workflow `Fork upstream PR` (`.github/workflows/fork-upstream-pr.yml`) and
-that the summary is what you reviewed. Reject anything else that asks for the
-`upstream-pr` environment.
+- The link carries the title and description as they were when the workflow
+  ran. If either changes afterwards, run the workflow again for a new link.
+- A very long description does not fit in a link. The comment says so, and
+  the description is pasted by hand.
+- GitHub ticks "Allow edits by maintainers" by default. Untick it unless
+  upstream should be able to push to the branch.
+- Once the upstream pull request exists, the workflow refuses to post another
+  link for that branch.
 
 ### When upstream asks for changes
 
@@ -85,8 +91,8 @@ it opens a pull request into `main`:
   request with a fresh one.
 - **Upstream changed files under `.github/`:** the pull request waits and the
   run fails. Read the workflow changes, then merge by hand. Workflows on
-  `main` can ask for the tokens, so these are never merged unread. If the test
-  matrix changed, update the required check names in the `main` ruleset.
+  `main` can ask for the sync token, so these are never merged unread. If the
+  test matrix changed, update the required check names in the `main` ruleset.
 - **Conflict:** the branch is upstream's tip and the run fails. Fetch it,
   merge `main` into it locally, resolve, and push to the same branch. Then
   merge the pull request by hand.
@@ -106,11 +112,9 @@ is not enough: the next run opens another.
 
 | Setting | Value |
 |---|---|
-| Default branch | `main`. Both environments release their token to it alone. |
+| Default branch | `main`. The `fork-sync` environment releases its token to it alone. |
 | Variable `FORK_UPSTREAM_REPO` | Upstream as `owner/name`. Both workflows do nothing without it. |
-| Variable `UPSTREAM_PR_DRY_RUN` | Anything but `false` makes `Fork upstream PR` print what it would do and stop. |
 | Environment `fork-sync` | Deployment branch `main` only. No reviewer. Secret `SYNC_TOKEN`. |
-| Environment `upstream-pr` | Deployment branch `main` only. Required reviewer. Secret `UPSTREAM_PR_TOKEN`. |
 | Ruleset on `main` | Pull request required with 0 approvals, required status checks, "require branches to be up to date" off, no force push, no deletion, no bypass. |
 | Ruleset on `up/**` | Updates restricted to the owner, no force push, no deletion. |
 | Merge methods | Merge commit only. |
@@ -123,16 +127,16 @@ is not enough: the next run opens another.
 There are no repository-level secrets. Pushes to `sync/*` and `up/*` run
 upstream's workflows, which could read them.
 
-## Tokens
+## The token
 
 | Secret | Kind | Access |
 |---|---|---|
 | `SYNC_TOKEN` | Fine-grained, this repository only | Contents, Pull requests and Workflows: read and write |
-| `UPSTREAM_PR_TOKEN` | Classic | `public_repo` only |
 
-Both expire. A lapsed `SYNC_TOKEN` shows up as a failed `Fork sync` run. To
-renew either, create a new token with the same access and replace the secret
-in its environment.
+It is the only stored credential, and it cannot reach any other repository.
+It expires: a lapsed token shows up as a failed `Fork sync` run. To renew it,
+create a new token with the same access and replace the secret in the
+`fork-sync` environment.
 
 ## Limits
 
@@ -142,5 +146,7 @@ in its environment.
   and merges the rewritten commits alongside the old ones.
 - The trailer check also refuses a genuine human co-author. Offer such a
   branch upstream by hand.
+- Nothing checks the upstream pull request after it is created. The ruleset
+  on `up/**` is what keeps unreviewed commits off the branch.
 - Scheduled workflows stop after 60 days without repository activity.
   Re-enable `Fork sync` from the Actions tab if that happens.

@@ -1,13 +1,16 @@
 ---
-# Fork only. Offers a reviewed group branch to the upstream repository once
-# its pull request here is merged and carries the `upstream` label.
-# See .github/FORK.md.
+# Fork only. Once a group branch's pull request here is merged and carries
+# the `upstream` label, checks the branch and posts a link that opens the
+# upstream pull request, filled in. A person clicks it. See .github/FORK.md.
 #
-# The jobs do nothing unless the repository variable FORK_UPSTREAM_REPO is
-# set (for example `owner/name`), so they stay inert anywhere else.
+# The workflow holds no token that can reach upstream and sends nothing
+# there. The pull request is created in the browser, by whoever clicks.
+#
+# The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
+# set (for example `owner/name`), so it stays inert anywhere else.
 #
 # `pull_request_target` runs this file from `main`. Nothing from the pull
-# request is checked out or executed: the jobs only read git history and the
+# request is checked out or executed: the job only reads git history and the
 # pull request's text. Values that come from the pull request reach the shell
 # through `env:`, never by interpolation into a script.
 #
@@ -24,14 +27,14 @@ on:
   workflow_dispatch:
     inputs:
       pr:
-        description: Number of the merged pull request in this fork to send upstream
+        description: Number of the merged pull request in this fork to offer upstream
         required: true
         type: string
 
 permissions: {}
 
 jobs:
-  validate:
+  offer:
     # Merged, labelled `upstream`, head branch `up/*` in this repository, and
     # the event is the merge itself or the `upstream` label being added.
     # Everything is checked again in the script from the API.
@@ -48,21 +51,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
-    outputs:
-      number: ${{ steps.check.outputs.number }}
-      head_ref: ${{ steps.check.outputs.head_ref }}
-      head_sha: ${{ steps.check.outputs.head_sha }}
-      text_sha: ${{ steps.check.outputs.text_sha }}
+      # To comment the link on the pull request.
+      pull-requests: write
     env:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
       UPSTREAM_REPO: ${{ vars.FORK_UPSTREAM_REPO }}
       BASE: main
       LABEL: upstream
+      # A link longer than this leaves the description out, to be pasted.
+      MAX_LINK: "6000"
     steps:
-      - name: Check the pull request may go upstream
-        id: check
+      - name: Check the branch and post the link
         shell: bash
         run: |
           set -euo pipefail
@@ -139,7 +139,6 @@ jobs:
 
           title=$(field .title)
           [ -n "$title" ] || stop "The pull request has no title."
-          printf '%s\n' "$title" >"$RUNNER_TEMP/title.txt"
           field '.body // ""' >"$RUNNER_TEMP/body.md"
 
           # The disclosure must be visible: a line inside an HTML comment
@@ -160,131 +159,41 @@ jobs:
             stop "A commit on $head_ref carries an attribution trailer."
           fi
 
-          text_sha=$(cat "$RUNNER_TEMP/title.txt" "$RUNNER_TEMP/body.md" |
-            sha256sum | cut -d' ' -f1)
-          {
-            echo "number=$PR_NUMBER"
-            echo "head_ref=$head_ref"
-            echo "head_sha=$head_sha"
-            echo "text_sha=$text_sha"
-          } >>"$GITHUB_OUTPUT"
+          # The link opens upstream's "Open a pull request" page with the
+          # title and description filled in. Everything is percent-encoded.
+          enc_title=$(jq -rn --arg v "$title" '$v | @uri')
+          enc_body=$(jq -rRs 'sub("[\r\n]+$"; "") | @uri' "$RUNNER_TEMP/body.md")
+          link="https://github.com/$UPSTREAM_REPO/compare/main...$owner:$head_ref"
+          link="$link?quick_pull=1&title=$enc_title"
+          with_body=yes
+          if [ $((${#link} + ${#enc_body})) -le "$MAX_LINK" ]; then
+            link="$link&body=$enc_body"
+          else
+            with_body=no
+          fi
 
-          # Show the description literally. The fence is longer than any run
-          # of tildes in it, so nothing in the text can close it early.
-          longest=$({ grep -o '~~~~*' "$RUNNER_TEMP/body.md" || true; } |
-            awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
-          fence=$(printf '~%.0s' $(seq 1 $((longest > 3 ? longest + 1 : 4))))
           {
-            echo "## Ready to offer upstream"
+            echo "Checked at \`$head_sha\`: ready to offer upstream."
             echo
-            echo "From \`$owner:$head_ref\` at \`$head_sha\` to \`$UPSTREAM_REPO\` main."
+            echo "**[Open the pull request on $UPSTREAM_REPO]($link)**"
             echo
-            echo "### Commits"
+            if [ "$with_body" = yes ]; then
+              echo "The link carries the title and description as they are" \
+                "now. If either changes, run the workflow again for a new link."
+            else
+              echo "The description is too long for a link. The link carries" \
+                "the title only: paste the description from this pull request."
+            fi
+            echo
+            echo "Before creating it, check that it shows these commits and" \
+              "no others:"
             echo
             echo '~~~text'
             git log --reverse --format='%h %s' "$range"
             echo '~~~'
-            echo
-            echo "### Title"
-            echo
-            echo '~~~text'
-            cat "$RUNNER_TEMP/title.txt"
-            echo '~~~'
-            echo
-            echo "### Description, exactly as it will be sent"
-            echo
-            echo "${fence}markdown"
-            cat "$RUNNER_TEMP/body.md"
-            echo
-            echo "$fence"
-          } >>"$GITHUB_STEP_SUMMARY"
+          } >"$RUNNER_TEMP/comment.md"
 
-  open:
-    needs: validate
-    runs-on: ubuntu-latest
-    # Holds UPSTREAM_PR_TOKEN. The job waits here for the required reviewer.
-    environment: upstream-pr
-    concurrency:
-      group: fork-upstream-pr-${{ needs.validate.outputs.number }}
-      cancel-in-progress: false
-    permissions:
-      pull-requests: write
-    env:
-      UPSTREAM_PR_TOKEN: ${{ secrets.UPSTREAM_PR_TOKEN }}
-      FORK_TOKEN: ${{ github.token }}
-      # Anything but the exact word `false` is a dry run.
-      DRY_RUN: ${{ vars.UPSTREAM_PR_DRY_RUN }}
-      UPSTREAM_REPO: ${{ vars.FORK_UPSTREAM_REPO }}
-      LABEL: upstream
-      PR_NUMBER: ${{ needs.validate.outputs.number }}
-      HEAD_REF: ${{ needs.validate.outputs.head_ref }}
-      HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
-      TEXT_SHA: ${{ needs.validate.outputs.text_sha }}
-    steps:
-      - name: Open the upstream pull request
-        shell: bash
-        run: |
-          set -euo pipefail
+          gh pr comment "$PR_NUMBER" --repo "$repo" \
+            --body-file "$RUNNER_TEMP/comment.md"
 
-          repo=$GITHUB_REPOSITORY
-          owner=$GITHUB_REPOSITORY_OWNER
-          summary() { printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
-          stop() {
-            summary "**Refused:** $*"
-            printf '::error::%s\n' "$*"
-            exit 1
-          }
-
-          # The approval may come long after the checks. Make sure what was
-          # shown for approval is still what would be sent.
-          now=$(git ls-remote "https://github.com/$repo.git" \
-            "refs/heads/$HEAD_REF" | cut -f1)
-          [ "$now" = "$HEAD_SHA" ] ||
-            stop "$HEAD_REF has moved since it was checked. Nothing was sent."
-
-          GH_TOKEN=$FORK_TOKEN gh pr view "$PR_NUMBER" --repo "$repo" \
-            --json state,labels,title,body >"$RUNNER_TEMP/pr.json"
-          [ "$(jq -r .state "$RUNNER_TEMP/pr.json")" = MERGED ] ||
-            stop "Pull request #$PR_NUMBER is no longer merged. Nothing was sent."
-          jq -e --arg label "$LABEL" 'any(.labels[]; .name == $label)' \
-            "$RUNNER_TEMP/pr.json" >/dev/null ||
-            stop "The $LABEL label was removed. Nothing was sent."
-          title=$(jq -r .title "$RUNNER_TEMP/pr.json")
-          printf '%s\n' "$title" >"$RUNNER_TEMP/title.txt"
-          jq -r '.body // ""' "$RUNNER_TEMP/pr.json" >"$RUNNER_TEMP/body.md"
-          text_sha=$(cat "$RUNNER_TEMP/title.txt" "$RUNNER_TEMP/body.md" |
-            sha256sum | cut -d' ' -f1)
-          [ "$text_sha" = "$TEXT_SHA" ] ||
-            stop "The title or description changed since it was checked." \
-              "Nothing was sent; run the workflow again."
-
-          if [ "$DRY_RUN" != false ]; then
-            summary "**Dry run.** Would open a pull request on" \
-              "\`$UPSTREAM_REPO\` main from \`$owner:$HEAD_REF\` titled: $title"
-            echo "Dry run: nothing was sent."
-            exit 0
-          fi
-
-          [ -n "${UPSTREAM_PR_TOKEN:-}" ] ||
-            stop "UPSTREAM_PR_TOKEN is not set in the upstream-pr environment."
-
-          url=$(GH_TOKEN=$UPSTREAM_PR_TOKEN gh pr create --repo "$UPSTREAM_REPO" \
-            --base main --head "$owner:$HEAD_REF" \
-            --title "$title" --body-file "$RUNNER_TEMP/body.md" \
-            --no-maintainer-edit)
-          summary "Opened $url"
-
-          # A pull request takes the branch tip at the moment it is created.
-          # If the branch moved in that instant, take the pull request back.
-          sent=$(GH_TOKEN=$UPSTREAM_PR_TOKEN gh pr view "$url" \
-            --json headRefOid --jq .headRefOid)
-          if [ "$sent" != "$HEAD_SHA" ]; then
-            GH_TOKEN=$UPSTREAM_PR_TOKEN gh pr close "$url" \
-              --comment "Opened from the wrong commit, closing."
-            stop "$HEAD_REF moved while the pull request was being opened," \
-              "so $url was closed. Review the new commits here, then reopen" \
-              "that pull request by hand."
-          fi
-
-          GH_TOKEN=$FORK_TOKEN gh pr comment "$PR_NUMBER" --repo "$repo" \
-            --body "Offered upstream: $url"
+          cat "$RUNNER_TEMP/comment.md" >>"$GITHUB_STEP_SUMMARY"
