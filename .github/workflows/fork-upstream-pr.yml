@@ -60,7 +60,9 @@ jobs:
       BASE: main
       LABEL: upstream
       # A link longer than this leaves the description out, to be pasted.
-      MAX_LINK: "6000"
+      # GitHub's limit is not documented and covers the request's headers
+      # too, so this is kept well under what was seen to work.
+      MAX_LINK: "4000"
     steps:
       - name: Check the branch and post the link
         shell: bash
@@ -163,12 +165,16 @@ jobs:
           # title and description filled in. Everything is percent-encoded.
           enc_title=$(jq -rn --arg v "$title" '$v | @uri')
           enc_body=$(jq -rRs 'sub("[\r\n]+$"; "") | @uri' "$RUNNER_TEMP/body.md")
-          link="https://github.com/$UPSTREAM_REPO/compare/main...$owner:$head_ref"
-          link="$link?quick_pull=1&title=$enc_title"
+          # Nothing that could end a Markdown link or start a new query
+          # parameter may be left unencoded, whatever jq version runs this.
+          [[ $enc_title$enc_body =~ ^[A-Za-z0-9%._~-]*$ ]] ||
+            stop "The title or description could not be encoded safely."
+          short_link="https://github.com/$UPSTREAM_REPO/compare/main...$owner:$head_ref"
+          short_link="$short_link?quick_pull=1&title=$enc_title"
+          link="$short_link&body=$enc_body"
           with_body=yes
-          if [ $((${#link} + ${#enc_body})) -le "$MAX_LINK" ]; then
-            link="$link&body=$enc_body"
-          else
+          if [ "${#link}" -gt "$MAX_LINK" ]; then
+            link=$short_link
             with_body=no
           fi
 
@@ -180,13 +186,18 @@ jobs:
             if [ "$with_body" = yes ]; then
               echo "The link carries the title and description as they are" \
                 "now. If either changes, run the workflow again for a new link."
+              echo
+              echo "If it shows an error page, use" \
+                "[this link with the title only]($short_link) and paste the" \
+                "description from this pull request."
             else
               echo "The description is too long for a link. The link carries" \
                 "the title only: paste the description from this pull request."
             fi
             echo
-            echo "Before creating it, check that it shows these commits and" \
-              "no others:"
+            echo "Before creating it, check that the page shows" \
+              "\`$owner:$head_ref\` and these commits. If it shows any" \
+              "others, do not create it:"
             echo
             echo '~~~text'
             git log --reverse --format='%h %s' "$range"

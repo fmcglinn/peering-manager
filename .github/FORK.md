@@ -26,8 +26,8 @@ conflict on them.
    `AI disclosure:` that says which tool was used and to what extent.
    Upstream's `AI_POLICY.md` requires this.
 3. Review and merge it (merge commit).
-4. Add the `upstream` label when it should be sent. Before or after merging
-   both work.
+4. Add the `upstream` label when it should be offered. Before or after
+   merging both work.
 5. `Fork upstream PR` checks the branch and comments a link on the pull
    request. The link opens upstream's "Open a pull request" page with the
    title and description filled in.
@@ -56,6 +56,10 @@ with the pull request number.
   ran. If either changes afterwards, run the workflow again for a new link.
 - A very long description does not fit in a link. The comment says so, and
   the description is pasted by hand.
+- If the link shows a GitHub error page, use the second link in the comment,
+  which carries the title only, and paste the description.
+- If the page shows commits other than the ones listed in the comment, do
+  not create the pull request.
 - GitHub ticks "Allow edits by maintainers" by default. Untick it unless
   upstream should be able to push to the branch.
 - Once the upstream pull request exists, the workflow refuses to post another
