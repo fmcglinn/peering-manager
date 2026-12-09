@@ -6,8 +6,9 @@
 # The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
 # set (for example `owner/name`), so it stays inert anywhere else.
 #
-# Nothing is checked out. The labels and branch name come from the event and
-# reach the shell through `env:`, never by interpolation into a script.
+# Nothing is checked out. The labels are read from the API when the job runs,
+# so a re-run sees the current labels. Values from the pull request reach the
+# shell through `env:`, never by interpolation into a script.
 #
 # Only `run:` steps: no actions to pin.
 name: Fork PR label
@@ -17,6 +18,7 @@ on:
     types:
       - opened
       - reopened
+      - edited
       - synchronize
       - labeled
       - unlabeled
@@ -25,19 +27,31 @@ on:
 
 permissions: {}
 
+# Only the newest run per pull request matters.
+concurrency:
+  group: fork-pr-label-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   pr-label:
     name: pr-label
     # Pull requests opened by automation are not labelled by hand: upstream
-    # syncs (`sync/upstream-*`) and Dependabot. A skipped job counts as
-    # passing for a required check.
+    # syncs (`sync/upstream-*` in this repository) and Dependabot. A skipped
+    # job counts as passing for a required check.
     if: >-
       vars.FORK_UPSTREAM_REPO != '' &&
-      !startsWith(github.event.pull_request.head.ref, 'sync/upstream-') &&
+      !(
+        startsWith(github.event.pull_request.head.ref, 'sync/upstream-') &&
+        github.event.pull_request.head.repo.full_name == github.repository
+      ) &&
       github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
+    permissions:
+      # To read the pull request's current labels.
+      pull-requests: read
     env:
-      LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
     steps:
       - name: Check for exactly one of upstream or fork-only
@@ -45,6 +59,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          LABELS=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --json labels --jq '[.labels[].name]')
           has() { jq -e --arg l "$1" 'index($l) != null' <<<"$LABELS" >/dev/null; }
           upstream=no
           fork_only=no

@@ -27,9 +27,11 @@ Everyone follows these steps, people and coding agents alike.
    it. Upstream syncs and Dependabot pull requests are exempt.
 5. Merge with a merge commit once the checks pass.
 
-The label is what says where a change is going. The branch name only says
-what kind of change it is, except that `Fork upstream PR` only offers `up/`
-branches, so an `upstream` change must be on one before it can be offered.
+The label is what says where a change is going; `pr-label` checks only the
+label. Use the branch names in the table below all the same: `Fork upstream
+PR` only offers `up/` branches, so an `upstream` change must be on one before
+it can be offered. `pr-label` leaves a notice, not a failure, when `upstream`
+is on any other branch.
 
 ## Branches
 
@@ -157,8 +159,8 @@ is not enough: the next run opens another.
 | Allowed actions | GitHub-owned, plus the ones upstream's `ci.yml` uses. |
 | Labels | `upstream` and `fork-only` |
 
-There are no repository-level secrets. Pushes to `sync/*` and `up/*` run
-upstream's workflows, which could read them.
+There are no repository-level secrets. Pushes to any branch run upstream's
+workflows, which could read them.
 
 ## The token
 
@@ -176,7 +178,12 @@ create a new token with the same access and replace the secret in the
 - `pr-label` skips pull requests from `sync/upstream-*` branches and from
   Dependabot. Any other pull request, including one opened by a person from
   another fork, needs a label.
-
+- `pr-label` runs the copy of its workflow in the pull request, so a pull
+  request that edits `fork-pr-label.yml` can pass its own check. Read any
+  change to that file before merging.
+- `.github/CONTRIBUTING.md` and `CLAUDE.md` are fork-only today. If upstream
+  adds a `CLAUDE.md`, the next sync conflicts on it. If upstream adds a root
+  `CONTRIBUTING.md`, GitHub keeps showing this fork's `.github/` one.
 - Group pull requests are checked on their own, as upstream will see them.
   The merged result on `main` is tested by the run that follows the merge.
 - If upstream rewrites the history of its `main`, the sync does not notice
