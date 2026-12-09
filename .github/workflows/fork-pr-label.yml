@@ -1,0 +1,77 @@
+---
+# Fork only. Every pull request into `main` carries exactly one of the labels
+# `upstream` (meant to be offered upstream) or `fork-only` (stays in this
+# fork). This check fails until it does. See .github/FORK.md.
+#
+# The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
+# set (for example `owner/name`), so it stays inert anywhere else.
+#
+# Nothing is checked out. The labels and branch name come from the event and
+# reach the shell through `env:`, never by interpolation into a script.
+#
+# Only `run:` steps: no actions to pin.
+name: Fork PR label
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - labeled
+      - unlabeled
+    branches:
+      - main
+
+permissions: {}
+
+jobs:
+  pr-label:
+    name: pr-label
+    # Pull requests opened by automation are not labelled by hand: upstream
+    # syncs (`sync/upstream-*`) and Dependabot. A skipped job counts as
+    # passing for a required check.
+    if: >-
+      vars.FORK_UPSTREAM_REPO != '' &&
+      !startsWith(github.event.pull_request.head.ref, 'sync/upstream-') &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    env:
+      LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+    steps:
+      - name: Check for exactly one of upstream or fork-only
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          has() { jq -e --arg l "$1" 'index($l) != null' <<<"$LABELS" >/dev/null; }
+          upstream=no
+          fork_only=no
+          has upstream && upstream=yes
+          has fork-only && fork_only=yes
+
+          fail() {
+            printf '::error::%s\n' "$*"
+            printf '**Refused:** %s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          case "$upstream/$fork_only" in
+            no/no)
+              fail "Add one label: 'upstream' if this is meant for upstream," \
+                "'fork-only' if it stays in this fork." ;;
+            yes/yes)
+              fail "Remove one label: a pull request is either 'upstream' or" \
+                "'fork-only', not both." ;;
+          esac
+
+          if [ "$upstream" = yes ] &&
+            [[ $HEAD_REF != up/* && $HEAD_REF != review/* ]]; then
+            echo "::notice::Labelled 'upstream', but the branch is not up/ or" \
+              "review/. Fork upstream PR only offers up/ branches."
+          fi
+
+          printf 'Label: %s\n' \
+            "$([ "$upstream" = yes ] && echo upstream || echo fork-only)" \
+            >>"$GITHUB_STEP_SUMMARY"
