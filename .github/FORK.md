@@ -4,30 +4,57 @@ This repository is a fork that is run in its own right. Its `main` takes
 merges regardless of what upstream does. Changes meant for upstream are
 reviewed here first and offered upstream afterwards.
 
-Fork-only files are new files (`.github/workflows/fork-*.yml` and this page).
-Upstream's own files are not edited for fork purposes, so syncs do not
-conflict on them.
+Fork-only files are new files (`.github/workflows/fork-*.yml`, this page,
+`.github/CONTRIBUTING.md` and `CLAUDE.md`). Upstream's own files are not
+edited for fork purposes, so syncs do not conflict on them.
+
+## Making a change
+
+Everyone follows these steps, people and coding agents alike.
+
+1. Start every change on a new branch. Never commit to `main` and never push
+   to it; the `main` ruleset refuses pushes anyway.
+2. Name the branch by type: `fix/`, `feat/`, `ci/`, `docs/`, `refactor/` and
+   so on, then a short theme, for example `fix/api-client-ip-headers`.
+   A change meant for upstream goes on `up/<type>/<theme>` instead, cut from
+   upstream's `main` (see [Offering a group upstream](#offering-a-group-upstream)).
+3. Open a pull request into `main`.
+4. Give it exactly one label:
+   - `upstream`: meant to be offered to upstream.
+   - `fork-only`: stays in this fork.
+
+   The `pr-label` check fails until exactly one is set, and `main` requires
+   it. Upstream syncs and Dependabot pull requests are exempt.
+5. Merge with a merge commit once the checks pass.
+
+The label is what says where a change is going. The branch name only says
+what kind of change it is, except that `Fork upstream PR` only offers `up/`
+branches, so an `upstream` change must be on one before it can be offered.
 
 ## Branches
 
 | Branch | Purpose |
 |---|---|
 | `main` | The branch that is run. Changes arrive by pull request, merged with a merge commit. |
-| `up/<theme>` | A group of related changes for upstream. Cut from upstream's `main`, linear, no merge commits. Kept until upstream closes its pull request. |
-| `review/<theme>-N` | Follow-up commits for a group, reviewed here before they reach `up/<theme>`. |
-| `sync/upstream-<sha>` | Made by the sync workflow. Deleted by it once finished. |
+| `<type>/<theme>` | A change for this fork, for example `fix/…`, `feat/…`, `ci/…`, `docs/…`. Labelled `fork-only`. |
+| `up/<type>/<theme>` | A group of related changes for upstream. Cut from upstream's `main`, linear, no merge commits. Labelled `upstream`. Kept until upstream closes its pull request. |
+| `review/<type>/<theme>-N` | Follow-up commits for a group, reviewed here before they reach `up/<type>/<theme>`. Labelled `upstream`. |
+| `sync/upstream-<sha>` | Made by the sync workflow. Deleted by it once finished. No label needed. |
+
+Older groups named `up/<theme>` keep their names until they are closed.
 
 ## Offering a group upstream
 
-1. Cut `up/<theme>` from upstream's `main` and add the commits. Commits carry
-   no tool attribution.
-2. Open a pull request into `main` here. Write the description for upstream's
-   readers, following upstream's template, and include a visible line starting
-   `AI disclosure:` that says which tool was used and to what extent.
-   Upstream's `AI_POLICY.md` requires this.
+1. Cut `up/<type>/<theme>` from upstream's `main` and add the commits. Commits
+   carry no tool attribution.
+2. Open a pull request into `main` here with the `upstream` label. Write the
+   description for upstream's readers, following upstream's template, and
+   include a visible line starting `AI disclosure:` that says which tool was
+   used and to what extent. Upstream's `AI_POLICY.md` requires this.
 3. Review and merge it (merge commit).
-4. Add the `upstream` label when it should be offered. Before or after
-   merging both work.
+4. If it should not be offered yet, switch the label to `fork-only` before
+   merging and back to `upstream` when it should be. Adding `upstream` after
+   the merge starts the workflow too.
 5. `Fork upstream PR` checks the branch and comments a link on the pull
    request. The link opens upstream's "Open a pull request" page with the
    title and description filled in.
@@ -67,19 +94,21 @@ with the pull request number.
 
 ### When upstream asks for changes
 
-Nothing goes on `up/<theme>` before it is reviewed here. A push to it updates
-the upstream pull request at once.
+Nothing goes on `up/<type>/<theme>` before it is reviewed here. A push to it
+updates the upstream pull request at once.
 
-1. Put the new commits on `review/<theme>-N`, cut from `up/<theme>`.
-2. Open a pull request from it into `main`, review and merge.
-3. Fast-forward `up/<theme>` to the reviewed commit and push. The upstream
-   pull request updates.
+1. Put the new commits on `review/<type>/<theme>-N`, cut from
+   `up/<type>/<theme>`.
+2. Open a pull request from it into `main` with the `upstream` label, review
+   and merge.
+3. Fast-forward `up/<type>/<theme>` to the reviewed commit and push. The
+   upstream pull request updates.
 
 ### When a group must be rebased
 
 Rebase locally, review the result here as a pull request, then force-push
-`up/<theme>`. The ruleset on `up/**` blocks force pushes, so this needs a
-deliberate bypass.
+`up/<type>/<theme>`. The ruleset on `up/**` blocks force pushes, so this
+needs a deliberate bypass.
 
 Groups are not stacked. A group that needs another group's changes waits
 until that one is merged upstream, then is cut from the new upstream `main`.
@@ -117,16 +146,16 @@ is not enough: the next run opens another.
 | Setting | Value |
 |---|---|
 | Default branch | `main`. The `fork-sync` environment releases its token to it alone. |
-| Variable `FORK_UPSTREAM_REPO` | Upstream as `owner/name`. Both workflows do nothing without it. |
+| Variable `FORK_UPSTREAM_REPO` | Upstream as `owner/name`. The fork workflows do nothing without it. |
 | Environment `fork-sync` | Deployment branch `main` only. No reviewer. Secret `SYNC_TOKEN`. |
-| Ruleset on `main` | Pull request required with 0 approvals, required status checks, "require branches to be up to date" off, no force push, no deletion, no bypass. |
+| Ruleset on `main` | Pull request required with 0 approvals, required status checks (upstream's CI plus `pr-label`), "require branches to be up to date" off, no force push, no deletion, no bypass. |
 | Ruleset on `up/**` | Updates restricted to the owner, no force push, no deletion. |
 | Merge methods | Merge commit only. |
 | Allow auto-merge | On. |
 | Automatically delete head branches | Off. |
 | Workflow permissions | Read-only default token. Actions may not create or approve pull requests. |
 | Allowed actions | GitHub-owned, plus the ones upstream's `ci.yml` uses. |
-| Label | `upstream` |
+| Labels | `upstream` and `fork-only` |
 
 There are no repository-level secrets. Pushes to `sync/*` and `up/*` run
 upstream's workflows, which could read them.
@@ -143,6 +172,10 @@ create a new token with the same access and replace the secret in the
 `fork-sync` environment.
 
 ## Limits
+
+- `pr-label` skips pull requests from `sync/upstream-*` branches and from
+  Dependabot. Any other pull request, including one opened by a person from
+  another fork, needs a label.
 
 - Group pull requests are checked on their own, as upstream will see them.
   The merged result on `main` is tested by the run that follows the merge.
