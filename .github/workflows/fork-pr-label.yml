@@ -1,0 +1,93 @@
+---
+# Fork only. Every pull request into `main` carries exactly one of the labels
+# `upstream` (meant to be offered upstream) or `fork-only` (stays in this
+# fork). This check fails until it does. See .github/FORK.md.
+#
+# The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
+# set (for example `owner/name`), so it stays inert anywhere else.
+#
+# Nothing is checked out. The labels are read from the API when the job runs,
+# so a re-run sees the current labels. Values from the pull request reach the
+# shell through `env:`, never by interpolation into a script.
+#
+# Only `run:` steps: no actions to pin.
+name: Fork PR label
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - edited
+      - synchronize
+      - labeled
+      - unlabeled
+    branches:
+      - main
+
+permissions: {}
+
+# Only the newest run per pull request matters.
+concurrency:
+  group: fork-pr-label-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-label:
+    name: pr-label
+    # Pull requests opened by automation are not labelled by hand: upstream
+    # syncs (`sync/upstream-*` in this repository) and Dependabot. A skipped
+    # job counts as passing for a required check.
+    if: >-
+      vars.FORK_UPSTREAM_REPO != '' &&
+      !(
+        startsWith(github.event.pull_request.head.ref, 'sync/upstream-') &&
+        github.event.pull_request.head.repo.full_name == github.repository
+      ) &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      # To read the pull request's current labels.
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+    steps:
+      - name: Check for exactly one of upstream or fork-only
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LABELS=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --json labels --jq '[.labels[].name]')
+          has() { jq -e --arg l "$1" 'index($l) != null' <<<"$LABELS" >/dev/null; }
+          upstream=no
+          fork_only=no
+          has upstream && upstream=yes
+          has fork-only && fork_only=yes
+
+          fail() {
+            printf '::error::%s\n' "$*"
+            printf '**Refused:** %s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          case "$upstream/$fork_only" in
+            no/no)
+              fail "Add one label: 'upstream' if this is meant for upstream," \
+                "'fork-only' if it stays in this fork." ;;
+            yes/yes)
+              fail "Remove one label: a pull request is either 'upstream' or" \
+                "'fork-only', not both." ;;
+          esac
+
+          if [ "$upstream" = yes ] &&
+            [[ $HEAD_REF != up/* && $HEAD_REF != review/* ]]; then
+            echo "::notice::Labelled 'upstream', but the branch is not up/ or" \
+              "review/. Fork upstream PR only offers up/ branches."
+          fi
+
+          printf 'Label: %s\n' \
+            "$([ "$upstream" = yes ] && echo upstream || echo fork-only)" \
+            >>"$GITHUB_STEP_SUMMARY"
