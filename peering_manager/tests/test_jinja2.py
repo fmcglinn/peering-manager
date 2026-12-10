@@ -63,6 +63,55 @@ class Jinja2SandboxTestCase(TestCase):
         self.assertIn("64510", self.render("{{ dataset | iterate('asn') | list }}"))
 
 
+class Jinja2FilterMissingSessionsTestCase(TestCase):
+    """
+    `missing_sessions` with PeeringDB records: `peer_network` and `local_network`
+    share one IXLAN, and `local_as` is the local AS of the IXP linked to it.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from peeringdb.models import InternetExchange as PeeringDBInternetExchange
+        from peeringdb.models import IXLan, Network, NetworkIXLan, Organization
+
+        org = Organization.objects.create(id=1, name="Test Org")
+        cls.peer_network = Network.objects.create(id=1, org=org, asn=4199999991, name="Peer")
+        cls.local_network = Network.objects.create(id=2, org=org, asn=4199999990, name="Local")
+        ixlan = IXLan.objects.create(id=1, ix=PeeringDBInternetExchange.objects.create(id=1, name="IX", org=org))
+        cls.peer_netixlan = NetworkIXLan.objects.create(
+            asn=4199999991, net=cls.peer_network, ixlan=ixlan, ipaddr4="192.0.2.1", ipaddr6="2001:db8::1", speed=10000
+        )
+        cls.local_netixlan = NetworkIXLan.objects.create(
+            asn=4199999990,
+            net=cls.local_network,
+            ixlan=ixlan,
+            ipaddr4="192.0.2.254",
+            ipaddr6="2001:db8::ffff",
+            speed=10000,
+        )
+        cls.peer_as = AutonomousSystem.objects.create(asn=4199999991, name="Peer")
+        cls.local_as = AutonomousSystem.objects.create(asn=4199999990, name="Local", affiliated=True)
+        cls.ixp = InternetExchange.objects.create(
+            name="IX", slug="ix", local_autonomous_system=cls.local_as, peeringdb_ixlan=ixlan
+        )
+
+    def test_missing_sessions_peeringdb_network(self):
+        # With a PeeringDB network on either side, the records of `value` come back, as
+        # they do with two autonomous systems
+        for value, other in (
+            (self.peer_as, self.local_as),
+            (self.peer_network, self.local_as),
+            (self.peer_as, self.local_network),
+            (self.peer_network, self.local_network),
+        ):
+            for ixp in (None, self.ixp):
+                with self.subTest(value=value, other=other, ixp=ixp):
+                    self.assertEqual([self.peer_netixlan], list(FILTER_DICT["missing_sessions"](value, other, ixp)))
+        self.assertEqual(
+            [self.local_netixlan], list(FILTER_DICT["missing_sessions"](self.local_network, self.peer_network))
+        )
+
+
 class Jinja2FilterTestCase(TestCase):
     @classmethod
     def setUpTestData(cls):
