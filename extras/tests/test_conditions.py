@@ -121,6 +121,18 @@ class ConditionSetTest(SimpleTestCase):
         with self.assertRaisesMessage(ValueError, "Unknown operator: nope. Must be one of:"):
             ConditionSet({"and": [{"attr": "a", "value": 1, "op": "nope"}]})
 
+    def test_invalid_rules(self):
+        with self.assertRaisesMessage(ValueError, "Condition is missing required key(s): value"):
+            ConditionSet({"and": [{"attr": "a"}]})
+        with self.assertRaisesMessage(ValueError, "Condition is missing required key(s): attr, value"):
+            ConditionSet({"and": [{"op": "eq"}]})
+        with self.assertRaisesMessage(ValueError, "Condition has unknown key(s): operator"):
+            ConditionSet({"and": [{"attr": "a", "value": 1, "operator": "eq"}]})
+        with self.assertRaisesMessage(ValueError, "Condition must be a dictionary, not <class 'str'>."):
+            ConditionSet({"and": ["a"]})
+        with self.assertRaisesMessage(ValueError, "Condition must be a dictionary, not <class 'int'>."):
+            ConditionSet({"or": [1]})
+
 
 class WebhookConditionsCleanTest(SimpleTestCase):
     def webhook(self, conditions):
@@ -131,4 +143,10 @@ class WebhookConditionsCleanTest(SimpleTestCase):
         self.webhook({"AND": [{"attr": "a", "value": 1}]}).clean()
         with self.assertRaisesMessage(ValidationError, "Invalid logic type: xor (must be 'and' or 'or')") as cm:
             self.webhook({"xor": []}).clean()
+        self.assertEqual(list(cm.exception.error_dict), ["conditions"])
+        with self.assertRaisesMessage(ValidationError, "Condition is missing required key(s): value") as cm:
+            self.webhook({"and": [{"attr": "a"}]}).clean()
+        self.assertEqual(list(cm.exception.error_dict), ["conditions"])
+        with self.assertRaisesMessage(ValidationError, "Condition has unknown key(s): operator") as cm:
+            self.webhook({"and": [{"attr": "a", "value": 1, "operator": "eq"}]}).clean()
         self.assertEqual(list(cm.exception.error_dict), ["conditions"])
