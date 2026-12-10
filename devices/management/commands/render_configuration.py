@@ -1,7 +1,8 @@
+import sys
 from argparse import FileType
 from sys import stdin, stdout
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, OutputWrapper
 
 from ...models import Configuration, Router
 
@@ -54,6 +55,11 @@ class Command(BaseCommand):
         if options["limit"]:
             routers = routers.filter(hostname__in=options["limit"].split(","))
 
+        # The default is the process's stdout, bound when the parser is built, `-` gives
+        # the current one and a bare `--output` gives `None`: all go through `self.stdout`
+        output = options["output"]
+        output = self.stdout if output in (None, stdout, sys.stdout) else OutputWrapper(output)
+
         self.stdout.write("[*] Rendering configurations")
 
         for r in routers:
@@ -62,4 +68,7 @@ class Command(BaseCommand):
 
             r.configuration_template = t
             configuration = r.render_configuration()
-            self.stdout.write(configuration)
+            output.write(configuration)
+
+        if output is not self.stdout:
+            output.close()

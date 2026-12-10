@@ -274,6 +274,24 @@ class RenderConfigurationTest(CommandTestCase):
         out, err = self.render("x", "--limit", "none")
         self.assertEqual((out, err), ("[*] Rendering configurations\n", ""))
 
+    def test_output_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name, "out.txt")
+        for limit, expected in (("a", "host a\n"), ("a,b", "host a\nhost b\n")):
+            with self.subTest(limit=limit):
+                path.write_text("old content\n")
+                out, err = self.render("host {{ router.hostname }}", "--limit", limit, "--output", str(path))
+                self.assertEqual(path.read_text(), expected)
+                self.assertEqual((out, err), ("[*] Rendering configurations\n", ""))
+
+    def test_output_dash_is_standard_output(self):
+        # `-` is the standard output of the moment, which must be left open
+        with patch("sys.stdout", StringIO()) as current:
+            out, err = self.render("host {{ router.hostname }}", "--limit", "a", "--output", "-")
+            self.assertFalse(current.closed)
+        self.assertEqual((out, err), ("[*] Rendering configurations\nhost a\n", ""))
+
     def test_input_defaults_to_stdin(self):
         # The default is bound to the module's `stdin` when the parser is built
         target = "devices.management.commands.render_configuration.stdin"
