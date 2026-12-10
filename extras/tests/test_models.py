@@ -67,6 +67,13 @@ class IXAPITest(TestCase):
         )
         cls.ix_api = IXAPI.objects.get(name="IXP 1")
 
+    def setUp(self):
+        # Cache keys only hold the primary key and `bulk_create` skips `save()`, so nothing clears
+        # them: a value cached by another test or an earlier run would be read back here
+        for ix_api in IXAPI.objects.all():
+            ix_api.invalidate_cache()
+            self.addCleanup(ix_api.invalidate_cache)
+
     @patch(
         "requests.sessions.Session.post",
         return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/authenticate.json"),
