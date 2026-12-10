@@ -1,0 +1,175 @@
+---
+# Fork only. Links each group's pull requests here to the pull request that
+# was opened upstream from the group branch. See .github/FORK.md.
+#
+# The upstream pull request is created by hand in the browser, so nothing
+# records which one it became. This workflow finds it from upstream's public
+# API, by its head `owner:up/<type>/<theme>`. It then keeps one comment on
+# the `up/` pull request here, and on each `review/` pull request for the
+# same group, naming the upstream pull request and its state.
+#
+# Upstream is only read, with the default token. Nothing is written there.
+#
+# The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
+# set (for example `owner/name`), so it stays inert anywhere else.
+#
+# Nothing from a pull request is checked out or executed. Values from pull
+# requests reach the shell through `env:` or files, never by interpolation
+# into a script.
+#
+# Only `run:` steps with the runner's own gh and jq: no actions to pin.
+name: Fork upstream link
+
+on:
+  schedule:
+    - cron: "47 2 * * *"
+  # A `review/` pull request is linked as soon as it merges.
+  pull_request:
+    types:
+      - closed
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: fork-upstream-link
+  cancel-in-progress: false
+
+jobs:
+  link:
+    if: >-
+      vars.FORK_UPSTREAM_REPO != '' && (
+        github.event_name != 'pull_request' || (
+          github.event.pull_request.merged == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.event.pull_request.head.ref, 'review/')
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      # To list pull requests here and keep the link comment on them.
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: ${{ vars.FORK_UPSTREAM_REPO }}
+      # Set for a merged `review/` pull request; empty otherwise, meaning
+      # every group pull request is checked.
+      ONLY_PR: ${{ github.event.pull_request.number }}
+      BASE: main
+      BOT_LOGIN: github-actions[bot]
+      MARK: "<!-- fork-upstream-link -->"
+    steps:
+      - name: Link pull requests to their upstream pull request
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          repo=$GITHUB_REPOSITORY
+          owner=$GITHUB_REPOSITORY_OWNER
+          summary() { printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
+
+          # Group pull requests from this repository: head `up/` or
+          # `review/`, not closed without merging.
+          gh pr list --repo "$repo" --state all --base "$BASE" --limit 200 \
+            --json number,headRefName,isCrossRepository,state \
+            --jq '.[] | select(.isCrossRepository == false)
+              | select(.state != "CLOSED")
+              | select(.headRefName | test("^(up|review)/"))
+              | "\(.number)\t\(.headRefName)"' >"$RUNNER_TEMP/prs.tsv"
+
+          # Upstream pull requests, looked up once per group branch. The
+          # newest one from the branch is the one that counts. The cache is
+          # kept in files: `lookup` runs in a command substitution.
+          mkdir -p "$RUNNER_TEMP/upstream"
+          lookup() {
+            local cache="$RUNNER_TEMP/upstream/${1//\//__}"
+            if [ ! -e "$cache" ]; then
+              gh api --method GET "repos/$UPSTREAM_REPO/pulls" \
+                -f state=all -f per_page=100 -f head="$owner:$1" \
+                --jq 'sort_by(.number) | last // empty
+                  | "\(.number)\t\(if .merged_at then "merged"
+                      else .state end)\t\(.html_url)"' >"$cache.part" </dev/null
+              mv "$cache.part" "$cache"
+            fi
+            cat "$cache"
+          }
+
+          summary "| Pull request | Group | Upstream | Comment |"
+          summary "|---|---|---|---|"
+          linked=0
+          while IFS=$'\t' read -r number head; do
+            [ -z "$ONLY_PR" ] || [ "$number" = "$ONLY_PR" ] || continue
+
+            # `review/<type>/<theme>-N` belongs to `up/<type>/<theme>`.
+            case $head in
+              up/*) group=$head ;;
+              review/*)
+                rest=${head#review/}
+                if [[ $rest =~ ^(.+)-[0-9]+$ ]]; then
+                  group=up/${BASH_REMATCH[1]}
+                else
+                  summary "| #$number | \`$head\` | | not named \`review/<group>-N\` |"
+                  continue
+                fi ;;
+            esac
+            if ! [[ $group =~ ^up/[A-Za-z0-9._/-]+$ ]]; then
+              summary "| #$number | | | unexpected branch name |"
+              continue
+            fi
+
+            found=$(lookup "$group")
+            if [ -z "$found" ]; then
+              summary "| #$number | \`$group\` | none yet | |"
+              continue
+            fi
+            IFS=$'\t' read -r up_number up_state up_url <<<"$found"
+            [[ $up_number =~ ^[0-9]+$ ]] || {
+              summary "| #$number | \`$group\` | unexpected reply | |"
+              continue
+            }
+            [[ $up_url == "https://github.com/$UPSTREAM_REPO/pull/$up_number" ]] || {
+              summary "| #$number | \`$group\` | unexpected link | |"
+              continue
+            }
+            linked=$((linked + 1))
+
+            {
+              echo "$MARK"
+              if [[ $head == up/* ]]; then
+                echo "Offered upstream as [$UPSTREAM_REPO#$up_number]($up_url):" \
+                  "**$up_state**."
+              else
+                echo "\`$group\` is offered upstream as" \
+                  "[$UPSTREAM_REPO#$up_number]($up_url): **$up_state**." \
+                  "Fast-forwarding \`$group\` to this change updates that" \
+                  "pull request."
+              fi
+            } >"$RUNNER_TEMP/body.md"
+
+            # This workflow's own comment, if there is one.
+            gh api --paginate "repos/$repo/issues/$number/comments" </dev/null |
+              jq -s --arg login "$BOT_LOGIN" --arg mark "$MARK" \
+                'add // [] | map(select(.user.login == $login
+                  and (.body | startswith($mark)))) | last // empty' \
+              >"$RUNNER_TEMP/comment.json"
+
+            if [ ! -s "$RUNNER_TEMP/comment.json" ]; then
+              gh pr comment "$number" --repo "$repo" \
+                --body-file "$RUNNER_TEMP/body.md" >/dev/null </dev/null
+              action=added
+            elif [ "$(jq -r .body "$RUNNER_TEMP/comment.json")" = \
+              "$(cat "$RUNNER_TEMP/body.md")" ]; then
+              action=unchanged
+            else
+              id=$(jq -r .id "$RUNNER_TEMP/comment.json")
+              gh api --method PATCH "repos/$repo/issues/comments/$id" \
+                -F body=@"$RUNNER_TEMP/body.md" >/dev/null </dev/null
+              action=updated
+            fi
+            summary "| #$number | \`$group\` | #$up_number ($up_state) | $action |"
+          done <"$RUNNER_TEMP/prs.tsv"
+
+          summary ""
+          summary "Linked $linked pull requests."
