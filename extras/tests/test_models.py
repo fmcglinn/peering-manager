@@ -2,13 +2,14 @@ from unittest.mock import PropertyMock, patch
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.test import TestCase
 
 from net.models import Connection
 from peering.models import AutonomousSystem, InternetExchange
 from utils.testing import MockedResponse
 
-from ..models import IXAPI, ExportTemplate, TableConfig
+from ..models import IXAPI, ConfigContext, ExportTemplate, TableConfig, Webhook
 
 
 class ExportTemplateTest(TestCase):
@@ -21,6 +22,22 @@ class ExportTemplateTest(TestCase):
 
     def test_render(self):
         self.assertEqual("0", self.export_template.render())
+
+    def test_clean_reserved_name(self):
+        content_type = ContentType.objects.get_for_model(AutonomousSystem)
+        for name in ("table", "Table", "TABLE"):
+            with self.subTest(name=name):
+                export_template = ExportTemplate(content_type=content_type, name=name, template="x")
+                with self.assertRaisesMessage(
+                    ValidationError, f'"{name}" is a reserved name. Please choose a different name.'
+                ) as cm:
+                    export_template.clean()
+                self.assertEqual(["name"], list(cm.exception.message_dict))
+
+    def test_clean(self):
+        content_type = ContentType.objects.get_for_model(AutonomousSystem)
+        export_template = ExportTemplate(content_type=content_type, name="Tables", template="x")
+        export_template.clean()
 
 
 class IXAPITest(TestCase):
@@ -380,3 +397,62 @@ class IXAPIDataResolutionTest(TestCase):
             self.assertTrue(self.connection.set_ixapi_mac_address())
 
         patch_call.assert_not_called()
+
+
+class ConfigContextTest(TestCase):
+    def test_clean_data_not_an_object(self):
+        for data in ([1, 2], "foo", 123, None):
+            with self.subTest(data=data):
+                config_context = ConfigContext(name="Test", data=data)
+                with self.assertRaisesMessage(
+                    ValidationError, 'JSON data must be in object form. Example: {"foo": 123}'
+                ) as cm:
+                    config_context.clean()
+                self.assertEqual(["data"], list(cm.exception.message_dict))
+
+    def test_clean(self):
+        for data in ({"foo": 123}, {}):
+            with self.subTest(data=data):
+                ConfigContext(name="Test", data=data).clean()
+
+
+class WebhookTest(TestCase):
+    def build(self, **kwargs):
+        values = {
+            "name": "Test",
+            "payload_url": "https://example.com/hook",
+            "type_create": True,
+            "ssl_verification": True,
+        }
+        values.update(kwargs)
+        return Webhook(**values)
+
+    def test_clean_no_event_type(self):
+        webhook = self.build(type_create=False, type_update=False, type_delete=False)
+        with self.assertRaisesMessage(
+            ValidationError, "At least one event type must be selected: create, update, and/or delete."
+        ) as cm:
+            webhook.clean()
+        # The error is not attached to a field
+        self.assertFalse(hasattr(cm.exception, "error_dict"))
+
+    def test_clean_ca_file_without_ssl_verification(self):
+        webhook = self.build(ssl_verification=False, ca_file_path="/etc/ssl/ca.pem")
+        with self.assertRaisesMessage(
+            ValidationError, "Do not specify a CA certificate file if SSL verification is disabled."
+        ) as cm:
+            webhook.clean()
+        self.assertEqual(["ca_file_path"], list(cm.exception.message_dict))
+
+    def test_clean(self):
+        cases = {
+            "create only": {},
+            "update only": {"type_create": False, "type_update": True},
+            "delete only": {"type_create": False, "type_delete": True},
+            "ca file with ssl verification": {"ca_file_path": "/etc/ssl/ca.pem"},
+            "empty ca file without ssl verification": {"ssl_verification": False, "ca_file_path": ""},
+            "null ca file without ssl verification": {"ssl_verification": False, "ca_file_path": None},
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label):
+                self.build(**kwargs).clean()
