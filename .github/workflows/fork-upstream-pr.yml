@@ -205,6 +205,13 @@ jobs:
             echo '~~~text'
             git log --reverse --format='%h %s' "$range"
             echo '~~~'
+            echo
+            # A link cannot set this option, and the `up: updates by the
+            # owner only` ruleset would reject a maintainer's push anyway.
+            echo "Untick **Allow edits by maintainers** before creating it." \
+              "Changes upstream asks for are reviewed here before they go" \
+              "on \`$head_ref\`: see \"When upstream asks for changes\"" \
+              "in \`.github/FORK.md\`."
           } >"$RUNNER_TEMP/comment.md"
 
           gh pr comment "$PR_NUMBER" --repo "$repo" \
