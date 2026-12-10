@@ -113,8 +113,8 @@ class IXAPITestCase(ViewTestCases.PrimaryObjectViewTestCase):
             "identity": "1234",
         }
 
-    @patch("extras.models.ixapi.IXAPI.version", return_value=1)
-    def test_get_object_anonymous(self, *_):
+    @patch("extras.models.ixapi.IXAPI.version", new_callable=PropertyMock, return_value=1)
+    def test_get_object_anonymous(self, version):
         with patch(
             "extras.models.ixapi.IXAPI.get_accounts",
             return_value=[
@@ -123,9 +123,11 @@ class IXAPITestCase(ViewTestCases.PrimaryObjectViewTestCase):
             ],
         ):
             super().test_get_object_anonymous()
+        # The page read the version through the property, so the mock took effect
+        version.assert_called_once_with()
 
-    @patch("extras.models.ixapi.IXAPI.version", return_value=1)
-    def test_get_object_with_permission(self, *_):
+    @patch("extras.models.ixapi.IXAPI.version", new_callable=PropertyMock, return_value=1)
+    def test_get_object_with_permission(self, version):
         with patch(
             "extras.models.ixapi.IXAPI.get_accounts",
             return_value=[
@@ -134,6 +136,24 @@ class IXAPITestCase(ViewTestCases.PrimaryObjectViewTestCase):
             ],
         ):
             super().test_get_object_with_permission()
+        # The page read the version through the property, so the mock took effect
+        version.assert_called_once_with()
+
+    def test_get_object_version_deprecation_notice(self):
+        instance = self._get_queryset().first()
+
+        self.add_permissions("view")
+
+        # Only version 1 is flagged as deprecated
+        for version, expected in ((1, True), (2, False)):
+            with (
+                patch("extras.models.ixapi.IXAPI.version", new_callable=PropertyMock, return_value=version),
+                patch("extras.models.ixapi.IXAPI.get_identity", return_value=None),
+            ):
+                response = self.client.get(instance.get_absolute_url())
+
+            self.assertHttpStatus(response, 200)
+            self.assertEqual(expected, "IX-API version 1 is deprecated" in response.content.decode())
 
     def test_get_object_with_unreachable_ixapi(self):
         instance = self._get_queryset().first()

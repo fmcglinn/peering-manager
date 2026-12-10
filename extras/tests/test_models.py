@@ -11,6 +11,11 @@ from utils.testing import MockedResponse
 
 from ..models import IXAPI, ConfigContext, ExportTemplate, TableConfig, Webhook
 
+# IX-API version 1 is deprecated (providers' cease date 2026-07-01) but pyixapi and Peering Manager still support
+# it, so endpoint names are checked for version 2 first, then version 1. Drop the version 1 cases with that support.
+IXAPI_ACCOUNTS_ENDPOINTS = ((2, "/accounts"), (1, "/customers"))
+IXAPI_PRODUCTS_ENDPOINTS = ((2, "/product-offerings"), (1, "/products"))
+
 
 class ExportTemplateTest(TestCase):
     @classmethod
@@ -126,56 +131,77 @@ class IXAPITest(TestCase):
         "requests.sessions.Session.post",
         return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/authenticate.json"),
     )
-    @patch("pyixapi.core.api.API.version", return_value=1)
     def test_get_accounts(self, *_):
-        with patch(
-            "requests.sessions.Session.get",
-            return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/accounts.json"),
-        ):
-            a = self.ix_api.get_accounts()
-            self.assertEqual(2, len(a))
+        for version, endpoint in IXAPI_ACCOUNTS_ENDPOINTS:
+            with (
+                self.subTest(version=version),
+                patch("pyixapi.core.api.API.version", new_callable=PropertyMock, return_value=version),
+                patch(
+                    "requests.sessions.Session.get",
+                    return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/accounts.json"),
+                ) as get,
+            ):
+                a = self.ix_api.get_accounts()
+                self.assertEqual(2, len(a))
+                self.assertIn(endpoint, get.call_args.args[0])
 
     @patch(
         "requests.sessions.Session.post",
         return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/authenticate.json"),
     )
-    @patch("pyixapi.core.api.API.version", return_value=1)
     def test_get_identity(self, *_):
-        with patch(
-            "requests.sessions.Session.get",
-            return_value=MockedResponse(content=[{"id": "1234", "name": "Customer 1"}]),
-        ):
-            self.assertIsNone(self.ix_api.get_identity())
-            self.ix_api.identity = "1234"
-            self.assertEqual("1234", self.ix_api.get_identity().id)
+        for version, endpoint in IXAPI_ACCOUNTS_ENDPOINTS:
+            with (
+                self.subTest(version=version),
+                patch("pyixapi.core.api.API.version", new_callable=PropertyMock, return_value=version),
+            ):
+                self.ix_api.identity = ""
+                with patch(
+                    "requests.sessions.Session.get",
+                    return_value=MockedResponse(content=[{"id": "1234", "name": "Account 1"}]),
+                ) as get:
+                    self.assertIsNone(self.ix_api.get_identity())
+                    self.ix_api.identity = "1234"
+                    self.assertEqual("1234", self.ix_api.get_identity().id)
+                    self.assertIn(endpoint, get.call_args.args[0])
 
-        # If API yields more than one account
-        with patch(
-            "requests.sessions.Session.get",
-            return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/accounts.json"),
-        ):
-            self.assertIsNone(self.ix_api.get_identity())
+                # If API yields more than one account
+                with patch(
+                    "requests.sessions.Session.get",
+                    return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/accounts.json"),
+                ):
+                    self.assertIsNone(self.ix_api.get_identity())
 
     @patch(
         "requests.sessions.Session.post",
         return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/authenticate.json"),
     )
-    @patch("pyixapi.core.api.API.version", return_value=1)
     def test_get_network_service_configs(self, *_):
-        with patch(
-            "requests.sessions.Session.get",
-            side_effect=[
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/network_service_configs.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/network_services.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/network_features.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/products.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/macs.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/ips.json"),
-            ],
-        ):
-            i = self.ix_api.get_network_service_configs()
-            self.assertEqual("1234", i[0].id)
-            self.assertEqual("production", i[0].state)
+        for version, endpoint in IXAPI_PRODUCTS_ENDPOINTS:
+            # Endpoint data is cached per IX-API, so each version must fetch it again
+            self.ix_api.invalidate_cache()
+            with (
+                self.subTest(version=version),
+                patch("pyixapi.core.api.API.version", new_callable=PropertyMock, return_value=version),
+                patch(
+                    "requests.sessions.Session.get",
+                    side_effect=[
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/network_service_configs.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/network_services.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/network_features.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/products.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/macs.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/ips.json"),
+                    ],
+                ) as get,
+            ):
+                i = self.ix_api.get_network_service_configs()
+                self.assertEqual("1234", i[0].id)
+                self.assertEqual("production", i[0].state)
+                urls = [c.args[0] for c in get.call_args_list]
+                self.assertTrue(any(u.endswith(endpoint) for u in urls))
+                other = next(e for v, e in IXAPI_PRODUCTS_ENDPOINTS if v != version)
+                self.assertFalse(any(u.endswith(other) for u in urls))
 
     def test_get_account_dict(self):
         self.ix_api.identity = "1234"
@@ -191,22 +217,32 @@ class IXAPITest(TestCase):
         "requests.sessions.Session.post",
         return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/authenticate.json"),
     )
-    @patch("pyixapi.core.api.API.version", return_value=1)
     def test_get_network_services(self, *_):
-        with patch(
-            "requests.sessions.Session.get",
-            side_effect=[
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/network_service_configs.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/network_services.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/network_features.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/products.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/macs.json"),
-                MockedResponse(fixture="extras/tests/fixtures/ix_api/ips.json"),
-            ],
-        ):
-            i = self.ix_api.get_network_services()
-            self.assertEqual("1234", i[0].id)
-            self.assertEqual(1234, i[0].peeringdb_ixid)
+        for version, endpoint in IXAPI_PRODUCTS_ENDPOINTS:
+            # Endpoint data is cached per IX-API, so each version must fetch it again
+            self.ix_api.invalidate_cache()
+            with (
+                self.subTest(version=version),
+                patch("pyixapi.core.api.API.version", new_callable=PropertyMock, return_value=version),
+                patch(
+                    "requests.sessions.Session.get",
+                    side_effect=[
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/network_service_configs.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/network_services.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/network_features.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/products.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/macs.json"),
+                        MockedResponse(fixture="extras/tests/fixtures/ix_api/ips.json"),
+                    ],
+                ) as get,
+            ):
+                i = self.ix_api.get_network_services()
+                self.assertEqual("1234", i[0].id)
+                self.assertEqual(1234, i[0].peeringdb_ixid)
+                urls = [c.args[0] for c in get.call_args_list]
+                self.assertTrue(any(u.endswith(endpoint) for u in urls))
+                other = next(e for v, e in IXAPI_PRODUCTS_ENDPOINTS if v != version)
+                self.assertFalse(any(u.endswith(other) for u in urls))
 
 
 class TableConfigTest(TestCase):
