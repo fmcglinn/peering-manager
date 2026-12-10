@@ -90,6 +90,19 @@ class ConditionSetTest(SimpleTestCase):
         self.assertFalse(ruleset.eval({"a": 1, "b": 0, "c": 0}))
         self.assertFalse(ruleset.eval({"a": 0, "b": 2}))
 
+    def test_logic_case(self):
+        rule_a = {"attr": "a", "value": 1}
+        rule_b = {"attr": "b", "value": 2}
+        self.assertTrue(ConditionSet({"AND": [rule_a, rule_b]}).eval({"a": 1, "b": 2}))
+        self.assertFalse(ConditionSet({"AND": [rule_a, rule_b]}).eval({"a": 1, "b": 0}))
+        self.assertTrue(ConditionSet({"Or": [rule_a, rule_b]}).eval({"a": 1, "b": 0}))
+        self.assertFalse(ConditionSet({"Or": [rule_a, rule_b]}).eval({"a": 0, "b": 0}))
+        # A nested set is recognised whatever the case of its logic key
+        ruleset = ConditionSet({"and": [rule_a, {"OR": [rule_b]}]})
+        self.assertIsInstance(ruleset.conditions[1], ConditionSet)
+        self.assertTrue(ruleset.eval({"a": 1, "b": 2}))
+        self.assertFalse(ruleset.eval({"a": 1, "b": 0}))
+
     def test_empty_sets(self):
         self.assertTrue(ConditionSet({"and": []}).eval({}))
         self.assertFalse(ConditionSet({"or": []}).eval({}))
@@ -115,6 +128,7 @@ class WebhookConditionsCleanTest(SimpleTestCase):
 
     def test_clean(self):
         self.webhook({"and": [{"attr": "a", "value": 1}]}).clean()
+        self.webhook({"AND": [{"attr": "a", "value": 1}]}).clean()
         with self.assertRaisesMessage(ValidationError, "Invalid logic type: xor (must be 'and' or 'or')") as cm:
             self.webhook({"xor": []}).clean()
         self.assertEqual(list(cm.exception.error_dict), ["conditions"])
