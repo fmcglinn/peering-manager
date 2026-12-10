@@ -178,9 +178,12 @@ create a new token with the same access and replace the secret in the
 - `pr-label` skips pull requests from `sync/upstream-*` branches and from
   Dependabot. Any other pull request, including one opened by a person from
   another fork, needs a label.
-- `pr-label` runs the copy of its workflow in the pull request, so a pull
-  request that edits `fork-pr-label.yml` can pass its own check. Read any
-  change to that file before merging.
+- `pr-label` and `Fork upstream PR` run on `pull_request`, so they use the
+  copy of their workflow file in the pull request. A pull request that edits
+  `fork-pr-label.yml` or `fork-upstream-pr.yml` can change its own checks.
+  Read any change to those files before merging. GitHub blocks
+  `pull_request_target`, which would run them from `main`, on public
+  repositories by default.
 - `.github/CONTRIBUTING.md` and `CLAUDE.md` are fork-only today. If upstream
   adds a `CLAUDE.md`, the next sync conflicts on it. If upstream adds a root
   `CONTRIBUTING.md`, GitHub keeps showing this fork's `.github/` one.

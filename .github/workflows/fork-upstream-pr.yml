@@ -9,16 +9,19 @@
 # The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
 # set (for example `owner/name`), so it stays inert anywhere else.
 #
-# `pull_request_target` runs this file from `main`. Nothing from the pull
-# request is checked out or executed: the job only reads git history and the
-# pull request's text. Values that come from the pull request reach the shell
-# through `env:`, never by interpolation into a script.
+# The trigger is `pull_request`, not `pull_request_target`, which GitHub
+# blocks on public repositories by default. The job needs no secrets, and it
+# gets its write permission only for pull requests from this repository.
+# Nothing from the pull request is checked out or executed: the job only
+# reads git history and the pull request's text. Values that come from the
+# pull request reach the shell through `env:`, never by interpolation into a
+# script.
 #
 # Only `run:` steps with the runner's own git and gh: no actions to pin.
 name: Fork upstream PR
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - closed
       - labeled
