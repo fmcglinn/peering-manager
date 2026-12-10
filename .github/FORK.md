@@ -124,8 +124,9 @@ Opening an issue upstream is done by a person, like the pull request itself.
 request here, it looks up the pull request upstream opened from the same
 branch. It then keeps one comment on the pull request here naming it and
 its state: open, merged or closed. Each `review/` pull request for the group
-gets the same comment, as soon as it merges. Until the upstream pull request
-exists, nothing is posted.
+gets the same comment: an open one on the daily run, a merged one as soon as
+it merges. Until the upstream pull request exists, nothing is posted. A
+failed upstream lookup fails the run.
 
 It only reads upstream, and adds nothing to upstream's pull request: the
 description there stays written for upstream's readers.
