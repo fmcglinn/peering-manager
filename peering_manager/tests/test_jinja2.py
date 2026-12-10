@@ -337,6 +337,20 @@ class Jinja2FilterTestCase(TestCase):
         )
         self.assertEqual(0, len(FILTER_DICT["get"](sessions, ip_address="2001:a::a")))
 
+    def test_get_list_and_queryset(self):
+        # get() returns the single match, or every match when there are zero or several,
+        # whether it is given a list or a queryset
+        queryset = RoutingPolicy.objects.order_by("slug")
+        accept_all = RoutingPolicy.objects.get(slug="accept-all")
+        import_known_prefixes = RoutingPolicy.objects.get(slug="import-known-prefixes")
+        reject_all = RoutingPolicy.objects.get(slug="reject-all")
+
+        for value in (queryset, list(queryset)):
+            with self.subTest(value=type(value).__name__):
+                self.assertEqual(import_known_prefixes, FILTER_DICT["get"](value, weight=128))
+                self.assertEqual([accept_all, reject_all], list(FILTER_DICT["get"](value, weight=255)))
+                self.assertEqual([], list(FILTER_DICT["get"](value, weight=1)))
+
     def test_unique(self):
         sessions = InternetExchangePeeringSession.objects.all()
         self.assertEqual(1, len(FILTER_DICT["unique_items"](sessions, "autonomous_system")))
