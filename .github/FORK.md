@@ -79,6 +79,30 @@ The workflow refuses when:
 If the label does not start the workflow, run it by hand from the Actions tab
 with the pull request number.
 
+### Issues and release notes
+
+Upstream does not require an issue for every pull request; about half of
+the external pull requests it merges link none. Open one only where it does
+a job:
+
+- **A new feature or a change in behaviour:** open the issue first, before
+  writing the code, so the maintainer can agree or redirect the design.
+- **A bug users would notice:** open one if it is worth tracking or others
+  may hit it. Otherwise a pull request with a clear description is enough.
+- **A small fix, documentation or examples:** open the pull request alone.
+
+Upstream turns off blank issues: use its bug, feature, documentation or
+housekeeping form. When an issue exists, start the commit summary with
+`Closes #N:` (or `Fixes #N:`) and fill in the template's `Fixes:` line.
+
+Do not edit `docs/release-notes/` or `CHANGELOG.md`. The maintainer writes
+the release notes in the release commit, and an entry from a group would
+conflict with it. To help him, give the description a one-line summary in
+the style of the release-note bullets: an imperative sentence, with the
+issue number when there is one.
+
+Opening an issue upstream is done by a person, like the pull request itself.
+
 ### Using the link
 
 - The link carries the title and description as they were when the workflow
