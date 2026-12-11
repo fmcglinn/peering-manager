@@ -80,6 +80,7 @@ jobs:
       TRACK_LABEL: upstream-tracking
     steps:
       - name: Find the upstream pull request of each group
+        id: find
         shell: bash
         run: |
           set -euo pipefail
@@ -223,7 +224,8 @@ jobs:
             local rc=0
             git merge-base --is-ancestor "$1" "$2" || rc=$?
             if [ "$rc" -gt 1 ]; then
-              printf '::error::Cannot compare %s with %s.\n' "$1" "$2"
+              # Not to standard output, which may be going to a file.
+              printf '::error::Cannot compare %s with %s.\n' "$1" "$2" >&2
               exit 1
             fi
             return "$rc"
@@ -380,7 +382,10 @@ jobs:
                 continue
               fi
               # No `#` before the number: here it would point at this
-              # repository's own issue of that number.
+              # repository's own issue of that number. For the same reason
+              # the title, which is upstream's text, loses any `#` and `@`:
+              # they could make a reference or a mention.
+              title=${title//[#@]/}
               issue=$(gh api --method POST "repos/$repo/issues" \
                 -f title="Upstream PR $up_number: ${title:0:200}" \
                 -F body=@"$RUNNER_TEMP/issue.md" \
@@ -476,7 +481,10 @@ jobs:
             summary "| \`$group\` | #$up_number ($up_state) | #$issue $action |"
           done <"$RUNNER_TEMP/open.tsv"
 
+      # Also when the step before failed: the comments do not depend on it,
+      # and this step copes with a missing issue.
       - name: Point each pull request at the tracking issue
+        if: ${{ !cancelled() && steps.find.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
