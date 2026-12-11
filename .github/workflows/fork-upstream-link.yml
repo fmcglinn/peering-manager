@@ -14,8 +14,8 @@
 # those issues are the queue of what is ready to offer. Afterwards the issue
 # is the one place that links to the upstream pull request; the comments on
 # pull requests here point at the issue. The open issues with the tracking
-# label are what upstream has not merged yet. When upstream closes a pull request without
-# merging, the issue says so and stays open for a person to decide. When a
+# label are what upstream has not merged yet. When upstream closes a pull
+# request without merging, the issue says so and stays open for a person to decide. When a
 # group that a branch is built on is merged or closed upstream, the issue
 # for that branch gets a comment saying the branch must be rebased.
 #
@@ -358,17 +358,18 @@ jobs:
           }
           # Upstream merged: say so and close issue $issue. Upstream closed
           # without merging: say so once and leave the issue for a person.
+          # Once for each upstream pull request: a branch may get another.
           ended() { # upstream state, state of the issue; sets $action
             if [ "$1" = merged ]; then
               [ "$2" = open ] || return 0
-              say "<!-- fork-upstream-track-end merged -->" \
+              say "<!-- fork-upstream-track-end merged $up_number -->" \
                 "Upstream merged its pull request."
               gh api --method PATCH "repos/$repo/issues/$issue" \
                 -f state=closed -f state_reason=completed \
                 >/dev/null </dev/null
               action=closed
             elif [ "$1" = closed ] && [ "$2" = open ]; then
-              say "<!-- fork-upstream-track-end closed -->" \
+              say "<!-- fork-upstream-track-end closed $up_number -->" \
                 "Upstream closed its pull request without merging." \
                 "This issue stays open until someone decides what to do" \
                 "with the branch, and closes it by hand."
@@ -419,9 +420,12 @@ jobs:
               heading="Not yet offered"
             fi
             # A title is somebody's text: a `#` or `@` in it could make a
-            # reference or a mention.
+            # reference or a mention. Trimmed, so that it compares equal to
+            # what is stored.
             title=${title//[#@]/}
-            want_title="$heading: ${title:0:200}"
+            title=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              <<<"${title:0:200}")
+            want_title="$heading: ${title:-$group}"
             {
               echo "$mark"
               if [ -n "$up_number" ]; then
@@ -492,6 +496,12 @@ jobs:
                   -f title="$want_title" -F body=@"$RUNNER_TEMP/issue.md" \
                   >/dev/null </dev/null
                 action=updated
+                # What the next step, and a branch built on this one, go by.
+                jq --argjson number "$issue" --arg body "$mark" \
+                  'map(if .number == $number then .body = $body else . end)' \
+                  "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/issues.json.new"
+                mv "$RUNNER_TEMP/issues.json.new" "$RUNNER_TEMP/issues.json"
+                index
               fi
             fi
             [[ $issue =~ ^[0-9]+$ ]] || {
@@ -599,8 +609,9 @@ jobs:
           summary() { printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
 
           # The issues as listed now, and those the step before knew of. An
-          # issue it has just opened may not be in the list yet, and it is
-          # skipped when one `review/` pull request merges.
+          # issue it has just opened or changed may not show in the list
+          # yet, so what it knew comes first. It is skipped when one
+          # `review/` pull request merges.
           gh api --paginate \
             "repos/$repo/issues?state=all&labels=$TRACK_LABEL&per_page=100" \
             </dev/null |
@@ -608,8 +619,9 @@ jobs:
               | map(select(.pull_request == null and .user.login == $login))' \
             >"$RUNNER_TEMP/listed.json"
           [ -s "$RUNNER_TEMP/issues.json" ] || echo '[]' >"$RUNNER_TEMP/issues.json"
-          jq -s 'add | unique_by(.number)' "$RUNNER_TEMP/listed.json" \
-            "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/known.json"
+          jq -s '(.[0] + .[1]) | group_by(.number) | map(.[0])' \
+            "$RUNNER_TEMP/issues.json" "$RUNNER_TEMP/listed.json" \
+            >"$RUNNER_TEMP/known.json"
 
           summary ""
           summary "| Pull request | Tracked in | Comment |"
