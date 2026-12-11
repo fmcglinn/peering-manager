@@ -634,7 +634,8 @@ def missing_sessions(value, other, ixp=None):
     else:
         raise ValueError(f"{other} is not an autonomous system or a peeringdb network")
 
-    return get_possible_peering_sessions(network_a, network_b, ixlan=ixlan)
+    # The records of the second network come back, those of `value` are wanted
+    return get_possible_peering_sessions(network_b, network_a, ixlan=ixlan)
 
 
 def prefix_list(value, family=0):
