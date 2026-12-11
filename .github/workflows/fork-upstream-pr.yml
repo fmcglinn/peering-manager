@@ -3,6 +3,10 @@
 # the `upstream` label, checks the branch and posts a link that opens the
 # upstream pull request, filled in. A person clicks it. See .github/FORK.md.
 #
+# A branch may be built on another group that upstream is still reviewing.
+# The comment then says so and lists the commits that are new, because
+# upstream will show the other group's commits in the pull request too.
+#
 # The workflow holds no token that can reach upstream and sends nothing
 # there. The pull request is created in the browser, by whoever clicks.
 #
@@ -71,6 +75,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Without this, a failed command inside `$(...)` in a function
+          # would not stop the run.
+          shopt -s inherit_errexit
 
           repo=$GITHUB_REPOSITORY
           owner=$GITHUB_REPOSITORY_OWNER
@@ -134,6 +141,81 @@ jobs:
           [ "$tree" != "$(git rev-parse 'upstream/main^{tree}')" ] ||
             stop "Everything on $head_ref is already upstream."
 
+          # A branch may be built on another group that upstream is still
+          # reviewing. It is built on a group when it contains that group's
+          # whole branch and upstream lacks those commits. Upstream will show
+          # that group's commits in this pull request too.
+          within() { # is commit $1 an ancestor of commit $2?
+            local rc=0
+            git merge-base --is-ancestor "$1" "$2" || rc=$?
+            [ "$rc" -le 1 ] || stop "Cannot compare $1 with $2."
+            return "$rc"
+          }
+          git fetch --quiet "https://github.com/$repo.git" \
+            '+refs/heads/up/*:refs/remotes/groups/up/*'
+          git for-each-ref --format='%(refname)' refs/remotes/groups/ \
+            >"$RUNNER_TEMP/groups.txt"
+          : >"$RUNNER_TEMP/bases.txt"
+          # The same branches as `^<ref>` lines, to leave their commits out.
+          : >"$RUNNER_TEMP/exclude.txt"
+          # Other branches at the very same commit: neither is built on the
+          # other.
+          : >"$RUNNER_TEMP/twins.txt"
+          while read -r ref; do
+            other=${ref#refs/remotes/groups/}
+            [ "$other" != "$head_ref" ] || continue
+            # Upstream has all of it: nothing of it would be offered.
+            ! within "$ref" upstream/main || continue
+            if [ "$(git rev-parse "$ref")" = "$head_sha" ]; then
+              echo "$other" >>"$RUNNER_TEMP/twins.txt"
+            elif within "$ref" fork/head; then
+              echo "$(git rev-parse "$ref") $other" >>"$RUNNER_TEMP/bases.txt"
+              echo "^$ref" >>"$RUNNER_TEMP/exclude.txt"
+            fi
+          done <"$RUNNER_TEMP/groups.txt"
+          new=$(git rev-list --count fork/head ^upstream/main --stdin \
+            <"$RUNNER_TEMP/exclude.txt")
+
+          # Number and state of the newest upstream pull request from a branch.
+          upstream_of() {
+            gh api --method GET "repos/$UPSTREAM_REPO/pulls" \
+              -f state=all -f per_page=100 -f head="$owner:$1" \
+              --jq 'sort_by(.number) | last // empty
+                | "\(.number) \(if .merged_at then "merged" else .state end)"' \
+              </dev/null
+          }
+
+          # Sharing commits with another branch without containing all of it
+          # means one was cut from an earlier commit of the other. Git cannot
+          # say which. If upstream has a pull request from the other branch,
+          # the shared commits are part of that pull request, and this
+          # branch carries an incomplete copy of it. If not, the comment
+          # names the other branch and a person decides.
+          partial=
+          : >"$RUNNER_TEMP/also-on.txt"
+          while read -r ref; do
+            other=${ref#refs/remotes/groups/}
+            [ "$other" != "$head_ref" ] || continue
+            ! awk -v name="$other" '$2 == name { found = 1 }
+              END { exit !found }' "$RUNNER_TEMP/bases.txt" || continue
+            # That branch contains this one: it is built on it, or the same.
+            ! within fork/head "$ref" || continue
+            left=$(git rev-list --count fork/head ^upstream/main "^$ref" \
+              --stdin <"$RUNNER_TEMP/exclude.txt")
+            [ "$left" != "$new" ] || continue
+            found=$(upstream_of "$other")
+            if [ -n "$found" ]; then
+              partial="$partial $other (#${found% *})"
+            else
+              echo "$other" >>"$RUNNER_TEMP/also-on.txt"
+            fi
+          done <"$RUNNER_TEMP/groups.txt"
+          [ -z "$partial" ] ||
+            stop "$head_ref carries some commits of a branch upstream has a" \
+              "pull request from, but not the whole branch:$partial. Rebase" \
+              "it onto that branch, or onto upstream main if upstream has" \
+              "merged it, and review it here again."
+
           # One upstream pull request per branch, whatever its state. The API
           # filters on the head as `owner:branch`.
           earlier=$(gh api --method GET "repos/$UPSTREAM_REPO/pulls" \
@@ -141,6 +223,50 @@ jobs:
             --jq '[.[] | "#\(.number) (\(.state))"] | join(", ")')
           [ -z "$earlier" ] ||
             stop "Upstream already has a pull request from $head_ref: $earlier."
+
+          # The same commits must not be offered twice under two names.
+          while read -r twin; do
+            found=$(upstream_of "$twin")
+            [ -z "$found" ] ||
+              stop "$head_ref is the same commit as $twin, which upstream" \
+                "already has a pull request from: #${found% *}."
+          done <"$RUNNER_TEMP/twins.txt"
+
+          # Each group this branch is built on must be under review upstream:
+          # offered, and neither merged nor closed. Where several branches
+          # name the same commit, the ones upstream knows are the group.
+          : >"$RUNNER_TEMP/built-on.txt"
+          cut -d' ' -f1 "$RUNNER_TEMP/bases.txt" | sort -u \
+            >"$RUNNER_TEMP/tips.txt"
+          while read -r tip; do
+            names=
+            offered=no
+            while read -r base_tip base; do
+              [ "$base_tip" = "$tip" ] || continue
+              names="$names $base"
+              found=$(upstream_of "$base")
+              [ -n "$found" ] || continue
+              offered=yes
+              read -r base_number base_state <<<"$found"
+              [[ $base_number =~ ^[0-9]+$ ]] ||
+                stop "Unexpected reply looking up $base upstream."
+              case $base_state in
+                open) ;;
+                merged)
+                  stop "$base, which $head_ref is built on, was merged" \
+                    "upstream as #$base_number. Rebase $head_ref onto" \
+                    "upstream main and review it here again." ;;
+                *)
+                  stop "$base, which $head_ref is built on, was closed" \
+                    "upstream (#$base_number) without merging. Rebuild" \
+                    "$head_ref on upstream main." ;;
+              esac
+              echo "$base $base_number" >>"$RUNNER_TEMP/built-on.txt"
+            done <"$RUNNER_TEMP/bases.txt"
+            [ "$offered" = yes ] ||
+              stop "$head_ref is built on$names, which has not been offered" \
+                "upstream. Offer it first."
+          done <"$RUNNER_TEMP/tips.txt"
 
           title=$(field .title)
           [ -n "$title" ] || stop "The pull request has no title."
@@ -154,6 +280,15 @@ jobs:
             "$RUNNER_TEMP/visible.md" ||
             stop "The description needs a visible line starting" \
               "'AI disclosure:' followed by the disclosure."
+
+          # Upstream's readers must be told that the pull request carries
+          # another one's commits.
+          while read -r base base_number; do
+            grep -Eq "(^|[^0-9A-Za-z/])#$base_number([^0-9]|\$)" \
+              "$RUNNER_TEMP/visible.md" ||
+              stop "The description must say that this builds on" \
+                "#$base_number ($base): upstream will show its commits here."
+          done <"$RUNNER_TEMP/built-on.txt"
 
           # Commits stay free of tool attribution; disclosure lives in the
           # text. Search a file: `grep -q` in a pipeline can end `git log`
@@ -206,6 +341,39 @@ jobs:
             git log --reverse --format='%h %s' "$range"
             echo '~~~'
             echo
+            if [ -s "$RUNNER_TEMP/built-on.txt" ]; then
+              echo "The list includes the commits of the group this branch" \
+                "is built on, which upstream is still reviewing:"
+              echo
+              # In code, so that GitHub adds no mention to upstream's page.
+              while read -r base base_number; do
+                echo "- \`$base\`, offered upstream as" \
+                  "\`$UPSTREAM_REPO#$base_number\`"
+              done <"$RUNNER_TEMP/built-on.txt"
+              echo
+              echo "New in this branch:"
+              echo
+              echo '~~~text'
+              git log --reverse --format='%h %s' fork/head ^upstream/main \
+                --stdin <"$RUNNER_TEMP/exclude.txt"
+              echo '~~~'
+              echo
+              echo "To offer it only after that group has merged upstream," \
+                "do not use the link. Rebase the branch then: see \"Building" \
+                "on a group under review\" in \`.github/FORK.md\`."
+              echo
+            fi
+            if [ -s "$RUNNER_TEMP/also-on.txt" ]; then
+              echo "Some of these commits are also on branches that have" \
+                "not been offered upstream. If they belong to one of those" \
+                "branches and not to this one, do not create the pull" \
+                "request:"
+              echo
+              while read -r other; do
+                echo "- \`$other\`"
+              done <"$RUNNER_TEMP/also-on.txt"
+              echo
+            fi
             # A link cannot set this option, and the `up: updates by the
             # owner only` ruleset would reject a maintainer's push anyway.
             echo "Untick **Allow edits by maintainers** before creating it." \
