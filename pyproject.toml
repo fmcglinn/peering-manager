@@ -100,8 +100,9 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# ICN001: makemigrations writes `import datetime`, not `import datetime as dt`
 # UP017: makemigrations writes `datetime.timezone.utc`, not the `datetime.UTC` alias
-"*/migrations/*" = ["B007", "N805", "N806", "N999", "UP017"]
+"*/migrations/*" = ["B007", "ICN001", "N805", "N806", "N999", "UP017"]
 "peering_manager/configuration.example.py" = ["N999"]
 "peering_manager/saml2_config.example.py" = ["N999"]
 
