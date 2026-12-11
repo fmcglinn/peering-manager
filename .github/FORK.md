@@ -142,8 +142,9 @@ not merged yet.
   stays closed.
 - **Offered:** the same issue becomes the tracking issue. It links to the
   upstream pull request and gives its state, the pull request here, and any
-  group the branch is built on. It loses the `upstream-waiting` label, and
-  is opened again if it had been closed.
+  group the branch is built on. It loses the `upstream-waiting` label. If
+  it had been closed, it is opened again while upstream's pull request is
+  open.
 - **Upstream merges:** the workflow says so on the issue and closes it.
 - **Upstream closes without merging:** the workflow says so on the issue and
   leaves it open. Decide what to do with the branch, then close the issue by
@@ -157,7 +158,8 @@ Where there is no issue, because upstream merged before one was opened, the
 comment names the upstream pull request in code formatting. A pull request
 that is still waiting to be offered gets no comment from this workflow. A
 `review/` pull request gets it on the daily run while open, and as soon as it
-merges. Until the upstream pull request exists, nothing is posted.
+merges. Until the upstream pull request exists, no comment is posted on the
+pull requests here.
 
 GitHub adds a "mentioned this pull request" entry to upstream's pull request
 for every pull request, issue or comment here that links to it. Keeping the
@@ -212,8 +214,9 @@ group has merged and the branch is rebased. There are two ways to offer it:
   group names each of them. The comment from `Fork upstream PR` lists the
   new commits separately.
 
-  The tracking issue for a group appears on the first run of `Fork upstream
-  link` after the group is offered: the next daily run, or a run by hand.
+  A group's issue exists from the time the group is merged here. `Fork
+  upstream PR` accepts it once the group has been offered and `Fork upstream
+  link` has run since: the next daily run, or a run by hand.
 
   Every `#N` in the description that is the number of such a tracking issue
   is replaced. Do not put a closing keyword such as `Fixes` or `Closes`
