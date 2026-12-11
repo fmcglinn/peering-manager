@@ -39,7 +39,7 @@ is on any other branch.
 |---|---|
 | `main` | The branch that is run. Changes arrive by pull request, merged with a merge commit. |
 | `<type>/<theme>` | A change for this fork, for example `fix/…`, `feat/…`, `ci/…`, `docs/…`. Labelled `fork-only`. |
-| `up/<type>/<theme>` | A group of related changes for upstream. Cut from upstream's `main`, linear, no merge commits. Labelled `upstream`. Kept until upstream closes its pull request. |
+| `up/<type>/<theme>` | A group of related changes for upstream. Cut from upstream's `main`, or from a group upstream is still reviewing. Linear, no merge commits. Labelled `upstream`. Kept until upstream closes its pull request and every branch built on it has been rebased. |
 | `review/<type>/<theme>-N` | Follow-up commits for a group, reviewed here before they reach `up/<type>/<theme>`. Labelled `upstream`. |
 | `sync/upstream-<sha>` | Made by the sync workflow. Deleted by it once finished. No label needed. |
 
@@ -48,7 +48,9 @@ Older groups named `up/<theme>` keep their names until they are closed.
 ## Offering a group upstream
 
 1. Cut `up/<type>/<theme>` from upstream's `main` and add the commits. Commits
-   carry no tool attribution.
+   carry no tool attribution. A change that needs a group upstream has not
+   merged yet is cut from that group's branch instead: see
+   [Building on a group under review](#building-on-a-group-under-review).
 2. Open a pull request into `main` here with the `upstream` label. Write the
    description for upstream's readers, following upstream's template, and
    include a visible line starting `AI disclosure:` that says which tool was
@@ -75,6 +77,8 @@ The workflow refuses when:
 - the disclosure line is missing, empty, or hidden in an HTML comment
 - a commit carries a `Co-authored-by:` or `Assisted-by:` trailer, or the
   words "generated with"
+- the branch is built on a group and one of the conditions under
+  [Building on a group under review](#building-on-a-group-under-review) holds
 
 If the label does not start the workflow, run it by hand from the Actions tab
 with the pull request number.
@@ -128,8 +132,26 @@ gets the same comment: an open one on the daily run, a merged one as soon as
 it merges. Until the upstream pull request exists, nothing is posted. A
 failed upstream lookup fails the run.
 
-It only reads upstream, and adds nothing to upstream's pull request: the
-description there stays written for upstream's readers.
+It only reads upstream, and the description there stays written for
+upstream's readers. GitHub itself adds a "mentioned this pull request" entry
+to upstream's pull request, because the comment here links to it.
+
+### Tracking what upstream still has open
+
+The same workflow keeps one issue here for each upstream pull request that is
+open, labelled `upstream-tracking`. The issue names the upstream pull request
+and its state, the pull request here, and any group the branch is built on.
+When upstream merges or closes the pull request, the workflow says so on the
+issue and closes it. So the open issues with that label are what upstream has
+not dealt with yet.
+
+The issues are opened and updated on the daily run and on a run by hand, not
+when a `review/` pull request merges. They name the upstream pull request in
+code formatting, not as a link, so that GitHub adds no entry upstream.
+
+The workflow finds its issues by the label and by their first line. An issue
+closed by hand is opened again while the upstream pull request is open. If
+the label is removed or the first line edited, the workflow opens another.
 
 ### When upstream asks for changes
 
@@ -149,8 +171,59 @@ Rebase locally, review the result here as a pull request, then force-push
 `up/<type>/<theme>`. The ruleset on `up/**` blocks force pushes, so this
 needs a deliberate bypass.
 
-Groups are not stacked. A group that needs another group's changes waits
-until that one is merged upstream, then is cut from the new upstream `main`.
+### Building on a group under review
+
+A change that needs a group upstream has not merged yet can be built on it:
+cut `up/<type>/<theme>` from that group's branch instead of upstream's `main`.
+The usual case is a fix whose test goes in a file that a group of tests adds.
+
+Upstream compares a pull request with its own `main`. So the pull request for
+such a branch shows the group's commits as well as the new ones, until the
+group has merged and the branch is rebased. There are two ways to offer it:
+
+- **Now.** The description says which pull request it builds on, by its
+  upstream number (`#N`), and that only the last commits are new. A branch
+  built on a branch that is itself built on a group names each of them. The
+  comment from `Fork upstream PR` lists the new commits separately.
+- **Once the group has merged upstream.** Do not use the link. When the group
+  has merged, rebase the branch onto upstream's `main` and force-push it (the
+  `up/**` ruleset needs a deliberate bypass). The branch has no upstream pull
+  request yet, so the push reaches nobody. Open a new pull request here from
+  it with the `upstream` label: merging that one posts a link that carries
+  the new commits alone.
+
+`Fork upstream PR` counts a branch as built on a group when it contains that
+group's whole branch and upstream lacks those commits. It then refuses when:
+
+- the group has not been offered upstream: offer it first
+- upstream has merged or closed the group's pull request: rebase first
+- the description does not mention each group's upstream pull request as `#N`
+
+It refuses any branch, built on a group or not, when:
+
+- the branch is the same commit as a branch upstream already has a pull
+  request from
+- the branch carries some commits of a branch upstream has a pull request
+  from, but not the whole branch. That branch moved after this one was cut
+  from it: rebase onto it
+
+When a branch shares commits in that way with a branch that has not been
+offered upstream, the workflow cannot tell which of the two the commits
+belong to. It posts the link, and the comment names the other branch.
+
+Keep a group's branch until every branch built on it has been rebased. Both
+workflows read what a branch is built on from the branches themselves, and
+the comment that says a rebase is due cannot be made once the group's branch
+is gone.
+
+If upstream rewrites the group's commits when it merges them, as it has done
+before, the branch still carries the old ones and its upstream pull request
+keeps showing them. Rebase it onto upstream's `main` as in
+[When a group must be rebased](#when-a-group-must-be-rebased). The tracking
+issue for the branch gets a comment when this is due.
+
+Every change to a group means rebasing each branch built on it, so build on a
+group only when the change cannot stand on upstream's `main`.
 
 ## Syncing from upstream
 
@@ -194,7 +267,8 @@ is not enough: the next run opens another.
 | Automatically delete head branches | Off. |
 | Workflow permissions | Read-only default token. Actions may not create or approve pull requests. |
 | Allowed actions | GitHub-owned, plus the ones upstream's `ci.yml` uses. |
-| Labels | `upstream` and `fork-only` |
+| Issues | On. `Fork upstream link` keeps its tracking issues there. |
+| Labels | `upstream` and `fork-only`. `Fork upstream link` creates `upstream-tracking` itself. |
 
 There are no repository-level secrets. Pushes to any branch run upstream's
 workflows, which could read them.
@@ -233,6 +307,10 @@ create a new token with the same access and replace the secret in the
 - After the upstream pull request is created, `Fork upstream link` only
   reports its state here. It does not check what upstream shows. The ruleset on
   `up/**` is what keeps unreviewed commits off the branch.
+- `Fork upstream PR` and `Fork upstream link` read which group a branch is
+  built on from the branches themselves. Once a group's branch is deleted,
+  branches built on it are no longer recognised as such: `Fork upstream PR`
+  offers one as an ordinary branch, with the group's old commits in its list.
 - `Fork upstream link` takes the newest upstream pull request from a branch.
   It finds `review/` pull requests only when they are named
   `review/<type>/<theme>-N`.
