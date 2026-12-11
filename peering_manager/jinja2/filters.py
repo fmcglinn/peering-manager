@@ -216,8 +216,8 @@ def get(queryset, **kwargs):
     """
     q = filter(queryset, **kwargs)
 
-    if q.count() == 1:
-        return q.get()
+    if length(q) == 1:
+        return q.get() if isinstance(q, QuerySet) else q[0]
     return q
 
 
