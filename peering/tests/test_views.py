@@ -1,15 +1,25 @@
 import ipaddress
+from unittest.mock import patch
 
-from django.test import TestCase
+from django.contrib import messages
+from django.contrib.messages import get_messages
+from django.core import mail
+from django.test import TestCase, override_settings
+from django.urls import reverse
 
 from bgp.models import Relationship
+from extras.enums import JournalEntryKind
+from extras.models import JournalEntry
+from messaging.models import Contact, ContactAssignment, ContactRole
 from net.models import Connection
 from peeringdb.models import InternetExchange as PeeringDBIX
 from peeringdb.models import IXLan, IXLanPrefix, Network, NetworkIXLan, Organization
+from utils.testing import TestCase as UserTestCase
 from utils.testing import ViewTestCases
 
 from ..enums import BGPGroupStatus, BGPSessionStatus, PeeringRequestStatus, PeeringRequestType
 from ..models import *
+from ..views import autonomous_system as autonomous_system_views
 from ..views.internet_exchange import InternetExchangePeeringDBImport
 
 
@@ -47,6 +57,104 @@ class AutonomousSystemTestCase(
             "affiliated": False,
             "tags": [],
         }
+
+
+@override_settings(
+    LOGIN_REQUIRED=True,
+    EMAIL_CC_CONTACTS=[("noc@example.com", "NOC")],
+    SERVER_EMAIL="peering-manager@example.com",
+)
+class AutonomousSystemEmailTestCase(UserTestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.autonomous_system = AutonomousSystem.objects.create(asn=64501, name="With Contact")
+        cls.no_contact_as = AutonomousSystem.objects.create(asn=64502, name="Without Contact")
+        ContactAssignment.objects.create(
+            object=cls.autonomous_system,
+            contact=Contact.objects.create(name="Peering", email="peering@example.net"),
+            role=ContactRole.objects.create(name="Peering", slug="peering"),
+        )
+        cls.form_data = {
+            "recipient": ["peering@example.net"],
+            "cc": ["noc@example.com"],
+            "subject": "Peering request",
+            "body": "Let us peer.",
+        }
+
+    def _url(self, autonomous_system):
+        return reverse("peering:autonomoussystem_email", kwargs={"pk": autonomous_system.pk})
+
+    def _messages(self, response):
+        return [(m.level, str(m)) for m in get_messages(response.wsgi_request)]
+
+    def test_get_without_permission(self):
+        response = self.client.get(self._url(self.autonomous_system))
+        self.assertHttpStatus(response, 403)
+
+    def test_get_with_permission(self):
+        self.add_permissions("peering.send_email")
+        response = self.client.get(self._url(self.autonomous_system))
+        self.assertHttpStatus(response, 200)
+        self.assertContains(response, "peering@example.net")
+        self.assertContains(response, "noc@example.com")
+
+    def test_get_redirects_when_as_cannot_receive_email(self):
+        self.add_permissions("peering.send_email")
+        response = self.client.get(self._url(self.no_contact_as))
+        self.assertRedirects(response, self.no_contact_as.get_absolute_url(), fetch_redirect_response=False)
+
+    def test_post_sends_email(self):
+        self.add_permissions("peering.send_email")
+        response = self.client.post(self._url(self.autonomous_system), self.form_data)
+
+        self.assertRedirects(response, self.autonomous_system.get_absolute_url(), fetch_redirect_response=False)
+        self.assertEqual([(messages.SUCCESS, "E-mail sent.")], self._messages(response))
+        self.assertEqual(1, len(mail.outbox))
+        message = mail.outbox[0]
+        self.assertEqual("Peering request", message.subject)
+        self.assertEqual("Let us peer.", message.body)
+        self.assertEqual(["peering@example.net"], message.to)
+        self.assertEqual(["noc@example.com"], message.cc)
+        self.assertEqual("peering-manager@example.com", message.from_email)
+        entry = JournalEntry.objects.get(assigned_object_id=self.autonomous_system.pk)
+        self.assertEqual(JournalEntryKind.INFO, entry.kind)
+
+    def test_post_rejected_when_as_cannot_receive_email(self):
+        self.add_permissions("peering.send_email")
+        form_class = autonomous_system_views.AutonomousSystemEmailForm
+        with patch.object(autonomous_system_views, "AutonomousSystemEmailForm", wraps=form_class) as form:
+            response = self.client.post(self._url(self.no_contact_as), self.form_data)
+
+        self.assertRedirects(response, self.no_contact_as.get_absolute_url(), fetch_redirect_response=False)
+        # Without the guard the response is the same (no recipient is valid, so the form fails
+        # and the view redirects), so check that the guard stops the request before any form is built
+        form.assert_not_called()
+        self.assertEqual(0, len(mail.outbox))
+        self.assertFalse(JournalEntry.objects.exists())
+
+    def test_post_invalid_recipient_sends_nothing(self):
+        self.add_permissions("peering.send_email")
+        data = {**self.form_data, "recipient": ["stranger@example.org"]}
+        response = self.client.post(self._url(self.autonomous_system), data)
+
+        self.assertRedirects(response, self.autonomous_system.get_absolute_url(), fetch_redirect_response=False)
+        self.assertEqual([], self._messages(response))
+        self.assertEqual(0, len(mail.outbox))
+        self.assertFalse(JournalEntry.objects.exists())
+
+    def test_post_send_failure(self):
+        self.add_permissions("peering.send_email")
+        with patch.object(autonomous_system_views.EmailMessage, "send", side_effect=OSError("SMTP down")):
+            response = self.client.post(self._url(self.autonomous_system), self.form_data)
+
+        self.assertRedirects(response, self.autonomous_system.get_absolute_url(), fetch_redirect_response=False)
+        journal_url = reverse("peering:autonomoussystem_journal", kwargs={"pk": self.autonomous_system.pk})
+        [(level, text)] = self._messages(response)
+        self.assertEqual(messages.ERROR, level)
+        self.assertIn(f'href="{journal_url}"', text)
+        entry = JournalEntry.objects.get(assigned_object_id=self.autonomous_system.pk)
+        self.assertEqual(JournalEntryKind.DANGER, entry.kind)
+        self.assertIn("Unable to send e-mail: SMTP down", entry.comments)
 
 
 class BGPGroupTestCase(ViewTestCases.PrimaryObjectViewTestCase):
