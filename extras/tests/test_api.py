@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
@@ -232,6 +232,7 @@ class IXAPITest(APIViewTestCases.View):
     def _mocked_accounts(self):
         return patch(
             "pyixapi.core.query.Request.get",
+            autospec=True,
             return_value=iter(MockedResponse(fixture="extras/tests/fixtures/ix_api/accounts.json").json()),
         )
 
@@ -239,7 +240,6 @@ class IXAPITest(APIViewTestCases.View):
         "requests.sessions.Session.post",
         return_value=MockedResponse(fixture="extras/tests/fixtures/ix_api/authenticate.json"),
     )
-    @patch("pyixapi.core.api.API.version", return_value=1)
     def test_accounts(self, *_):
         ixapi = IXAPI.objects.get(name="IXP 1")
         url = reverse("extras-api:ixapi-accounts")
@@ -260,28 +260,37 @@ class IXAPITest(APIViewTestCases.View):
             status.HTTP_400_BAD_REQUEST,
         )
 
-        with self._mocked_accounts():
-            response = self.client.post(
-                url,
-                data={
-                    "api_url": ixapi.api_url,
-                    "api_key": ixapi.api_key,
-                    "api_secret": ixapi.api_secret,
-                },
-                format="json",
-                **self.header,
-            )
-            self.assertHttpStatus(response, status.HTTP_200_OK)
-            # Only the identifier and the name are returned
-            self.assertEqual(
-                [{"id": "1234", "name": "Account 1"}, {"id": "5678", "name": "Account 2"}],
-                list(response.data),
-            )
+        # IX-API version 1 is deprecated (providers' cease date 2026-07-01) but pyixapi and Peering Manager still
+        # support it, so version 2 is checked first, then version 1. Drop the version 1 case with that support.
+        for version, endpoint in ((2, "/accounts"), (1, "/customers")):
+            with (
+                self.subTest(version=version),
+                patch("pyixapi.core.api.API.version", new_callable=PropertyMock, return_value=version),
+            ):
+                with self._mocked_accounts() as get:
+                    response = self.client.post(
+                        url,
+                        data={
+                            "api_url": ixapi.api_url,
+                            "api_key": ixapi.api_key,
+                            "api_secret": ixapi.api_secret,
+                        },
+                        format="json",
+                        **self.header,
+                    )
+                    self.assertHttpStatus(response, status.HTTP_200_OK)
+                    # Only the identifier and the name are returned
+                    self.assertEqual(
+                        [{"id": "1234", "name": "Account 1"}, {"id": "5678", "name": "Account 2"}],
+                        list(response.data),
+                    )
+                    self.assertTrue(get.call_args.args[0].url.endswith(endpoint))
 
-        # A known IX-API keeps its key and secret on the server
-        with self._mocked_accounts():
-            response = self.client.post(url, data={"ixapi": ixapi.pk}, format="json", **self.header)
-            self.assertHttpStatus(response, status.HTTP_200_OK)
+                # A known IX-API keeps its key and secret on the server
+                with self._mocked_accounts() as get:
+                    response = self.client.post(url, data={"ixapi": ixapi.pk}, format="json", **self.header)
+                    self.assertHttpStatus(response, status.HTTP_200_OK)
+                    self.assertTrue(get.call_args.args[0].url.endswith(endpoint))
 
     def test_accounts_requires_permission(self):
         user = User.objects.create(username="ixapi-reader")
