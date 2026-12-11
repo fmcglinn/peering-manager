@@ -493,13 +493,18 @@ jobs:
           repo=$GITHUB_REPOSITORY
           summary() { printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
 
-          # Listed again: the step before may have opened some.
+          # The issues as listed now, and those the step before knew of. An
+          # issue it has just opened may not be in the list yet, and it is
+          # skipped when one `review/` pull request merges.
           gh api --paginate \
             "repos/$repo/issues?state=all&labels=$TRACK_LABEL&per_page=100" \
             </dev/null |
             jq -s --arg login "$BOT_LOGIN" 'add // []
               | map(select(.pull_request == null and .user.login == $login))' \
-            >"$RUNNER_TEMP/issues.json"
+            >"$RUNNER_TEMP/listed.json"
+          [ -s "$RUNNER_TEMP/issues.json" ] || echo '[]' >"$RUNNER_TEMP/issues.json"
+          jq -s 'add | unique_by(.number)' "$RUNNER_TEMP/listed.json" \
+            "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/known.json"
 
           summary ""
           summary "| Pull request | Tracked in | Comment |"
@@ -509,7 +514,7 @@ jobs:
               --arg mark "<!-- fork-upstream-track $group $up_number -->" \
               'map(select((.body // "") | startswith($mark)))
                 | sort_by(.number) | last | .number // empty' \
-              "$RUNNER_TEMP/issues.json")
+              "$RUNNER_TEMP/known.json")
             if [[ $issue =~ ^[0-9]+$ ]]; then
               where="tracked in #$issue"
             else
