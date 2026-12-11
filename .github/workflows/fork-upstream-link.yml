@@ -8,11 +8,13 @@
 # the `up/` pull request here, and on each `review/` pull request for the
 # same group, naming the upstream pull request and its state.
 #
-# It keeps one issue here for each of those upstream pull requests, from
-# the time it is found until upstream merges it. The issue is the one place
-# that links to the upstream pull request; the comments on pull requests
-# here point at the issue. The open issues with the tracking label are what
-# upstream has not merged yet. When upstream closes a pull request without
+# It keeps one issue here for each group, from the time its pull request
+# here is merged with the `upstream` label until upstream merges it. Until
+# the upstream pull request exists the issue also carries the waiting label:
+# those issues are the queue of what is ready to offer. Afterwards the issue
+# is the one place that links to the upstream pull request; the comments on
+# pull requests here point at the issue. The open issues with the tracking
+# label are what upstream has not merged yet. When upstream closes a pull request without
 # merging, the issue says so and stays open for a person to decide. When a
 # group that a branch is built on is merged or closed upstream, the issue
 # for that branch gets a comment saying the branch must be rebased.
@@ -78,6 +80,10 @@ jobs:
       BOT_LOGIN: github-actions[bot]
       MARK: "<!-- fork-upstream-link -->"
       TRACK_LABEL: upstream-tracking
+      # Also on an issue whose group has not been offered upstream yet.
+      WAIT_LABEL: upstream-waiting
+      # The label that says a pull request here is meant for upstream.
+      LABEL: upstream
     steps:
       - name: Find the upstream pull request of each group
         id: find
@@ -100,10 +106,15 @@ jobs:
             gh pr list --repo "$repo" --state all --base "$BASE" --limit 1000 \
               --search "head:$prefix/" \
               --json number,headRefName,isCrossRepository,state \
+              --json labels,mergedAt,title \
               --jq '.[] | select(.isCrossRepository == false)
                 | select(.state != "CLOSED")
                 | select(.headRefName | test("^(up|review)/"))
-                | "\(.number)\t\(.headRefName)"'
+                | "\(.number)\t\(.headRefName)\t\(.state)\t\(
+                  (.labels // []) | map(.name) | join(",")
+                  | if . == "" then "-" else . end)\t\(
+                  .mergedAt // "-" | .[0:10])\t\(
+                  .title // "" | gsub("[[:cntrl:]]"; " "))"'
           done | sort -u -t $'\t' -k1,1nr >"$RUNNER_TEMP/prs.tsv"
           # The group branches that have a pull request here.
           awk -F'\t' '$2 ~ /^up\// { print $2 }' "$RUNNER_TEMP/prs.tsv" \
@@ -128,14 +139,17 @@ jobs:
           }
 
           # For the next steps. `tracked.tsv`: one line for each `up/` pull
-          # request whose branch has an upstream pull request. `links.tsv`:
-          # one line for each pull request to comment on.
+          # request whose branch has an upstream pull request. `waiting.tsv`:
+          # one line for each `up/` pull request merged here for upstream
+          # whose branch has none yet. `links.tsv`: one line for each pull
+          # request to comment on.
           : >"$RUNNER_TEMP/tracked.tsv"
+          : >"$RUNNER_TEMP/waiting.tsv"
           : >"$RUNNER_TEMP/links.tsv"
 
           summary "| Pull request | Group | Upstream |"
           summary "|---|---|---|"
-          while IFS=$'\t' read -r number head; do
+          while IFS=$'\t' read -r number head state labels merged_on pr_title; do
             [ -z "$ONLY_PR" ] || [ "$number" = "$ONLY_PR" ] || continue
 
             # `review/<type>/<theme>-N` belongs to `up/<type>/<theme>`.
@@ -163,7 +177,14 @@ jobs:
 
             found=$(lookup "$group")
             if [ -z "$found" ]; then
-              summary "| #$number | \`$group\` | none yet |"
+              if [[ $head == up/* ]] && [ "$state" = MERGED ] &&
+                [[ ,$labels, == *",$LABEL,"* ]]; then
+                printf '%s\t%s\t%s\t%s\n' "$group" "$number" "$merged_on" \
+                  "$pr_title" >>"$RUNNER_TEMP/waiting.tsv"
+                summary "| #$number | \`$group\` | not offered yet |"
+              else
+                summary "| #$number | \`$group\` | none yet |"
+              fi
               continue
             fi
             IFS=$'\t' read -r up_number up_state up_url up_title <<<"$found"
@@ -187,7 +208,7 @@ jobs:
 
       # Not for a single merged `review/` pull request: the daily run and a
       # run by hand look at every group.
-      - name: Keep an issue for each upstream pull request not yet merged
+      - name: Keep an issue for each group upstream has not merged
         if: github.event_name != 'pull_request'
         shell: bash
         run: |
@@ -197,16 +218,21 @@ jobs:
           repo=$GITHUB_REPOSITORY
           summary() { printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
           tracked=$RUNNER_TEMP/tracked.tsv
+          waiting=$RUNNER_TEMP/waiting.tsv
 
           summary ""
-          if [ ! -s "$tracked" ]; then
-            summary "No upstream pull requests to track."
+          if [ ! -s "$tracked" ] && [ ! -s "$waiting" ]; then
+            summary "Nothing merged here for upstream to track."
             exit 0
           fi
 
           gh label create "$TRACK_LABEL" --repo "$repo" --force \
             --color 5319e7 \
-            --description "Tracks a pull request offered upstream" \
+            --description "Tracks a group until upstream merges it" \
+            >/dev/null
+          gh label create "$WAIT_LABEL" --repo "$repo" --force \
+            --color fbca04 \
+            --description "Merged here, not offered upstream yet" \
             >/dev/null
 
           # Which group branches is each one built on? A branch is built on
@@ -251,14 +277,6 @@ jobs:
               '$1 == group { print $3 "\t" $4; exit }' "$tracked"
           }
 
-          # The issue that tracks upstream pull request $2 from branch $1.
-          issue_of() {
-            jq -r --arg mark "<!-- fork-upstream-track $1 $2 -->" \
-              'map(select((.body // "") | startswith($mark)))
-                | sort_by(.number) | last | .number // empty' \
-              "$RUNNER_TEMP/issues.json"
-          }
-
           # Is another branch at the same commit as $1 offered upstream?
           # Then that one is the group, and $1 is only another name for it.
           offered_twin() {
@@ -280,6 +298,47 @@ jobs:
             jq -s --arg login "$BOT_LOGIN" 'add // []
               | map(select(.pull_request == null and .user.login == $login))' \
             >"$RUNNER_TEMP/issues.json"
+
+          # One line for each: number, state, branch, the upstream number in
+          # its first line or `-`, and `waiting` or `-`. The first line is
+          # `<!-- fork-upstream-track <branch> -->` until the group is
+          # offered, then `<!-- fork-upstream-track <branch> <number> -->`.
+          index() {
+            jq -r --arg wait "$WAIT_LABEL" '.[]
+              | (.body // "" | split("\n")[0] | sub("\r$"; "")) as $first
+              | select(($first | startswith("<!-- fork-upstream-track "))
+                and ($first | endswith(" -->")))
+              | ($first[25:-4] | split(" ")) as $parts
+              | select(($parts | length) == 1 or ($parts | length) == 2)
+              | "\(.number)\t\(.state)\t\($parts[0])\t\($parts[1] // "-")\t\(
+                if any(.labels[]?; .name == $wait) then "waiting" else "-"
+                end)"' "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/issues.tsv"
+          }
+          index
+          # The issue for branch $1: the newest, if there are several.
+          issue_for() {
+            awk -F'\t' -v group="$1" '$3 == group' "$RUNNER_TEMP/issues.tsv" |
+              sort -t $'\t' -k1,1n | tail -n 1
+          }
+          # A line for each group in `bases.txt`, for the body of an issue.
+          built_on() {
+            local base base_number base_state base_issue how
+            while read -r base; do
+              IFS=$'\t' read -r base_number base_state \
+                <<<"$(upstream_of "$base")"
+              base_issue=$(issue_for "$base" | cut -f1)
+              how="not offered upstream"
+              [ -z "$base_state" ] || how="**$base_state**"
+              if [ -n "$base_issue" ]; then
+                echo "- Built on \`$base\`: #$base_issue, $how"
+              elif [ -n "$base_number" ]; then
+                echo "- Built on \`$base\`:" \
+                  "\`$UPSTREAM_REPO#$base_number\`, **$base_state**"
+              elif ! offered_twin "$base"; then
+                echo "- Built on \`$base\`: not offered upstream"
+              fi
+            done <"$RUNNER_TEMP/bases.txt"
+          }
 
           # Comments this workflow has made on issue $issue, by first line,
           # so that each thing is said once.
@@ -323,101 +382,141 @@ jobs:
           # group is the one that counts. A group comes before the branches
           # built on it, which have more commits, so that its issue exists
           # when theirs is written.
-          cut -f1 "$tracked" | awk '!seen[$0]++' | while read -r group; do
-            ahead=0
-            if git rev-parse --quiet --verify \
-              "refs/remotes/groups/$group" >/dev/null; then
-              ahead=$(git rev-list --count "refs/remotes/groups/$group" \
-                ^upstream/main)
-            fi
-            printf '%s\t%s\n' "$ahead" "$group"
-          done | sort -s -n -k1,1 | cut -f2 >"$RUNNER_TEMP/groups.txt"
+          cut -f1 "$tracked" "$waiting" | awk '!seen[$0]++' |
+            while read -r group; do
+              ahead=0
+              if git rev-parse --quiet --verify \
+                "refs/remotes/groups/$group" >/dev/null; then
+                ahead=$(git rev-list --count "refs/remotes/groups/$group" \
+                  ^upstream/main)
+              fi
+              printf '%s\t%s\n' "$ahead" "$group"
+            done | sort -s -n -k1,1 | cut -f2 >"$RUNNER_TEMP/groups.txt"
           while read -r group; do
             IFS=$'\t' read -r up_number up_state <<<"$(upstream_of "$group")"
-            title=$(awk -F'\t' -v group="$group" \
-              '$1 == group { print $5; exit }' "$tracked")
-            here=$(awk -F'\t' -v group="$group" \
-              '$1 == group { printf "%s#%s", sep, $2; sep = ", " }' "$tracked")
             # In a file first: a failure inside `<(...)` would go unnoticed.
             bases_of "$group" >"$RUNNER_TEMP/bases.txt"
 
-            up_url=https://github.com/$UPSTREAM_REPO/pull/$up_number
-            mark="<!-- fork-upstream-track $group $up_number -->"
+            if [ -n "$up_number" ]; then
+              title=$(awk -F'\t' -v group="$group" \
+                '$1 == group { print $5; exit }' "$tracked")
+              here=$(awk -F'\t' -v group="$group" '$1 == group {
+                printf "%s#%s", sep, $2; sep = ", " }' "$tracked")
+              shown="#$up_number ($up_state)"
+              up_url=https://github.com/$UPSTREAM_REPO/pull/$up_number
+              mark="<!-- fork-upstream-track $group $up_number -->"
+              # No `#` before the number: here it would point at this
+              # repository's own issue of that number.
+              heading="Upstream PR $up_number"
+            else
+              title=$(awk -F'\t' -v group="$group" \
+                '$1 == group { print $4; exit }' "$waiting")
+              here=$(awk -F'\t' -v group="$group" '$1 == group {
+                printf "%s#%s, merged %s", sep, $2, $3; sep = "; " }' \
+                "$waiting")
+              shown="not offered"
+              mark="<!-- fork-upstream-track $group -->"
+              heading="Not yet offered"
+            fi
+            # A title is somebody's text: a `#` or `@` in it could make a
+            # reference or a mention.
+            title=${title//[#@]/}
+            want_title="$heading: ${title:0:200}"
             {
               echo "$mark"
-              echo "Tracks the pull request opened upstream from \`$group\`."
-              echo
-              # The one link from this repository to the upstream pull
-              # request.
-              echo "- Upstream: [$UPSTREAM_REPO#$up_number]($up_url)," \
-                "**$up_state**"
-              echo "- Here: $here"
-              while read -r base; do
-                IFS=$'\t' read -r base_number base_state \
-                  <<<"$(upstream_of "$base")"
-                base_issue=
-                [ -z "$base_number" ] ||
-                  base_issue=$(issue_of "$base" "$base_number")
-                if [ -n "$base_issue" ]; then
-                  echo "- Built on \`$base\`: #$base_issue, **$base_state**"
-                elif [ -n "$base_number" ]; then
-                  echo "- Built on \`$base\`:" \
-                    "\`$UPSTREAM_REPO#$base_number\`, **$base_state**"
-                elif ! offered_twin "$base"; then
-                  echo "- Built on \`$base\`: not offered upstream"
-                fi
-              done <"$RUNNER_TEMP/bases.txt"
-              echo
-              echo "\`Fork upstream link\` keeps this issue up to date and" \
-                "closes it when upstream merges its pull request."
+              if [ -n "$up_number" ]; then
+                echo "Tracks the pull request opened upstream from \`$group\`."
+                echo
+                # The one link from this repository to the upstream pull
+                # request.
+                echo "- Upstream: [$UPSTREAM_REPO#$up_number]($up_url)," \
+                  "**$up_state**"
+                echo "- Here: $here"
+                built_on
+                echo
+                echo "\`Fork upstream link\` keeps this issue up to date and" \
+                  "closes it when upstream merges its pull request."
+              else
+                echo "\`$group\` is merged here and has not been offered" \
+                  "upstream."
+                echo
+                echo "- Here: $here"
+                built_on
+                echo
+                echo "To offer it, use the link in the comment that" \
+                  "\`Fork upstream PR\` left on the pull request here. If" \
+                  "upstream has moved on since, run \`Fork upstream PR\`" \
+                  "again with that pull request's number for a new link."
+                echo
+                echo "\`Fork upstream link\` turns this into the tracking" \
+                  "issue once the upstream pull request exists. If the" \
+                  "change will not be offered, close this issue by hand:" \
+                  "it then stays closed."
+              fi
             } >"$RUNNER_TEMP/issue.md"
 
-            jq --arg mark "$mark" 'map(select((.body // "")
-              | startswith($mark))) | sort_by(.number) | last // empty' \
-              "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/issue.json"
-
-            if [ ! -s "$RUNNER_TEMP/issue.json" ]; then
+            IFS=$'\t' read -r issue issue_state _ _ was_waiting \
+              <<<"$(issue_for "$group")"
+            if [ -z "$issue" ]; then
               if [ "$up_state" = merged ]; then
-                summary "| \`$group\` | #$up_number ($up_state) | none needed |"
+                summary "| \`$group\` | $shown | none needed |"
                 continue
               fi
-              # No `#` before the number: here it would point at this
-              # repository's own issue of that number. For the same reason
-              # the title, which is upstream's text, loses any `#` and `@`:
-              # they could make a reference or a mention.
-              title=${title//[#@]/}
+              labels=(-f "labels[]=$TRACK_LABEL")
+              [ -n "$up_number" ] || labels+=(-f "labels[]=$WAIT_LABEL")
               issue=$(gh api --method POST "repos/$repo/issues" \
-                -f title="Upstream PR $up_number: ${title:0:200}" \
-                -F body=@"$RUNNER_TEMP/issue.md" \
-                -f "labels[]=$TRACK_LABEL" --jq .number </dev/null)
+                -f title="$want_title" -F body=@"$RUNNER_TEMP/issue.md" \
+                "${labels[@]}" --jq .number </dev/null)
               issue_state=open
+              was_waiting=-
               action=opened
-              # So that a branch built on this one, later in the list, finds
-              # the issue.
+              # So that a branch built on this one, later in the list, and
+              # the next step find the issue.
               if [[ $issue =~ ^[0-9]+$ ]]; then
                 jq --argjson number "$issue" --arg body "$mark" \
                   '. + [{number: $number, body: $body, state: "open"}]' \
                   "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/issues.json.new"
                 mv "$RUNNER_TEMP/issues.json.new" "$RUNNER_TEMP/issues.json"
+                index
               fi
             else
-              issue=$(jq -r .number "$RUNNER_TEMP/issue.json")
-              issue_state=$(jq -r .state "$RUNNER_TEMP/issue.json")
               action=unchanged
+              jq --argjson number "$issue" \
+                '.[] | select(.number == $number)' \
+                "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/issue.json"
               if [ "$(jq -r '.body // ""' "$RUNNER_TEMP/issue.json")" != \
-                "$(cat "$RUNNER_TEMP/issue.md")" ]; then
+                "$(cat "$RUNNER_TEMP/issue.md")" ] ||
+                [ "$(jq -r '.title // ""' "$RUNNER_TEMP/issue.json")" != \
+                  "$want_title" ]; then
                 gh api --method PATCH "repos/$repo/issues/$issue" \
-                  -F body=@"$RUNNER_TEMP/issue.md" >/dev/null </dev/null
+                  -f title="$want_title" -F body=@"$RUNNER_TEMP/issue.md" \
+                  >/dev/null </dev/null
                 action=updated
               fi
             fi
             [[ $issue =~ ^[0-9]+$ ]] || {
-              summary "| \`$group\` | #$up_number ($up_state) |" \
-                "unexpected reply |"
+              summary "| \`$group\` | $shown | unexpected reply |"
               continue
             }
             echo "$issue" >>"$RUNNER_TEMP/handled.txt"
+
+            # Not offered yet: nothing more. An issue closed by hand stays
+            # closed, which says the change will not be offered.
+            if [ -z "$up_number" ]; then
+              summary "| \`$group\` | $shown | #$issue $action |"
+              continue
+            fi
             load_said
+
+            # It was waiting, and has now been offered.
+            if [ "$was_waiting" = waiting ]; then
+              gh api --method DELETE \
+                "repos/$repo/issues/$issue/labels/$WAIT_LABEL" \
+                >/dev/null </dev/null
+              say "<!-- fork-upstream-track-offered $up_number -->" \
+                "Offered upstream."
+              action=offered
+            fi
 
             # A group this branch is built on has been dealt with upstream,
             # and this branch still carries its commits.
@@ -452,17 +551,18 @@ jobs:
             else
               ended "$up_state" "$issue_state"
             fi
-            summary "| \`$group\` | #$up_number ($up_state) | #$issue $action |"
+            summary "| \`$group\` | $shown | #$issue $action |"
           done <"$RUNNER_TEMP/groups.txt"
 
           # Open issues that nothing above accounted for: the pull request
-          # here is gone, or the branch has a newer upstream pull request.
-          # One opened above is in the list too, and counts as accounted for.
-          # The first line of each names the upstream pull request it tracks.
+          # here is gone, or no longer merged for upstream. One opened above
+          # is in the list too, and counts as accounted for. The first line
+          # of each names the branch, and the upstream pull request if the
+          # branch was offered.
           jq -r '.[] | select(.state == "open")
-            | "\(.number)\t\(.body // "" | split("\n")[0])"' \
+            | "\(.number)\t\(.body // "" | split("\n")[0] | sub("\r$"; ""))"' \
             "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/open.tsv"
-          marker='^<!-- fork-upstream-track (up/[A-Za-z0-9._/-]+) ([0-9]+) -->$'
+          marker='^<!-- fork-upstream-track (up/[A-Za-z0-9._/-]+)( ([0-9]+))? -->$'
           while IFS=$'\t' read -r issue first; do
             ! grep -Fqx -- "$issue" "$RUNNER_TEMP/handled.txt" || continue
             if ! [[ $first =~ $marker ]]; then
@@ -470,7 +570,12 @@ jobs:
               continue
             fi
             group=${BASH_REMATCH[1]}
-            up_number=${BASH_REMATCH[2]}
+            up_number=${BASH_REMATCH[3]}
+            if [ -z "$up_number" ]; then
+              summary "| \`$group\` | not offered |" \
+                "#$issue left open: nothing merged here accounts for it |"
+              continue
+            fi
             up_state=$(gh api "repos/$UPSTREAM_REPO/pulls/$up_number" \
               --jq 'if .merged_at then "merged" else .state end' </dev/null)
             action="left open: $up_state upstream"
