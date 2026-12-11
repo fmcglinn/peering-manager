@@ -129,11 +129,21 @@ Opening an issue upstream is done by a person, like the pull request itself.
 request here, it looks up the pull request upstream opened from the same
 branch. A failed upstream lookup fails the run.
 
-It keeps one issue here for each of those upstream pull requests, labelled
-`upstream-tracking`. The issue links to the upstream pull request and gives
-its state, the pull request here, and any group the branch is built on. So
-the open issues with that label are what upstream has not merged yet.
+It keeps one issue here for each group, labelled `upstream-tracking`, from
+the time its pull request here is merged with the `upstream` label until
+upstream merges it. So the open issues with that label are what upstream has
+not merged yet.
 
+- **Merged here, not offered yet:** the issue is titled "Not yet offered",
+  also carries the `upstream-waiting` label, and names the pull request here
+  and the day it was merged. The open issues with that label are the queue
+  of what is ready to offer, for when upstream can take another pull
+  request. If the change will not be offered, close the issue by hand: it
+  stays closed.
+- **Offered:** the same issue becomes the tracking issue. It links to the
+  upstream pull request and gives its state, the pull request here, and any
+  group the branch is built on. It loses the `upstream-waiting` label, and
+  is opened again if it had been closed.
 - **Upstream merges:** the workflow says so on the issue and closes it.
 - **Upstream closes without merging:** the workflow says so on the issue and
   leaves it open. Decide what to do with the branch, then close the issue by
@@ -144,7 +154,8 @@ The issue is the one place here that links to the upstream pull request. The
 workflow keeps a comment on the `up/` pull request, and on each `review/`
 pull request for the group, that gives the state and points at the issue.
 Where there is no issue, because upstream merged before one was opened, the
-comment names the upstream pull request in code formatting. A
+comment names the upstream pull request in code formatting. A pull request
+that is still waiting to be offered gets no comment from this workflow. A
 `review/` pull request gets it on the daily run while open, and as soon as it
 merges. Until the upstream pull request exists, nothing is posted.
 
@@ -157,9 +168,10 @@ this fork does not have resolves to upstream's and links to it. Name its
 tracking issue instead.
 
 The issues are opened and updated on the daily run and on a run by hand, not
-when a `review/` pull request merges. The workflow finds them by the label
-and by their first line. If the label is removed or the first line edited,
-the workflow opens another.
+when a pull request merges. The workflow finds them by the
+`upstream-tracking` label and by their first line, which names the branch.
+If that label is removed or the first line edited, the workflow opens
+another.
 
 It only reads upstream, and the description there stays written for
 upstream's readers.
@@ -292,7 +304,7 @@ is not enough: the next run opens another.
 | Workflow permissions | Read-only default token. Actions may not create or approve pull requests. |
 | Allowed actions | GitHub-owned, plus the ones upstream's `ci.yml` uses. |
 | Issues | On. `Fork upstream link` keeps its tracking issues there, and `Fork upstream PR` reads them. |
-| Labels | `upstream` and `fork-only`. `Fork upstream link` creates `upstream-tracking` itself. |
+| Labels | `upstream` and `fork-only`. `Fork upstream link` creates `upstream-tracking` and `upstream-waiting` itself. |
 
 There are no repository-level secrets. Pushes to any branch run upstream's
 workflows, which could read them.
