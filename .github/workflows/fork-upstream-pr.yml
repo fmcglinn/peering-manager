@@ -6,6 +6,8 @@
 # A branch may be built on another group that upstream is still reviewing.
 # The comment then says so and lists the commits that are new, because
 # upstream will show the other group's commits in the pull request too.
+# The description here names that group by its tracking issue in this
+# repository; the link carries upstream's number in its place.
 #
 # The workflow holds no token that can reach upstream and sends nothing
 # there. The pull request is created in the browser, by whoever clicks.
@@ -60,12 +62,18 @@ jobs:
       contents: read
       # To comment the link on the pull request.
       pull-requests: write
+      # To find the tracking issue of a group the branch is built on.
+      issues: read
     env:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
       UPSTREAM_REPO: ${{ vars.FORK_UPSTREAM_REPO }}
       BASE: main
       LABEL: upstream
+      # `Fork upstream link` opens the tracking issues, as this account,
+      # with this label.
+      TRACK_LABEL: upstream-tracking
+      BOT_LOGIN: github-actions[bot]
       # A link longer than this leaves the description out, to be pasted.
       # GitHub's limit is not documented and covers the request's headers
       # too, so this is kept well under what was seen to work.
@@ -235,7 +243,17 @@ jobs:
           # Each group this branch is built on must be under review upstream:
           # offered, and neither merged nor closed. Where several branches
           # name the same commit, the ones upstream knows are the group.
+          # Each also needs its tracking issue here, which is how the
+          # description names it. Lines: branch, upstream number, issue.
           : >"$RUNNER_TEMP/built-on.txt"
+          if [ -s "$RUNNER_TEMP/bases.txt" ]; then
+            gh api --paginate \
+              "repos/$repo/issues?state=all&labels=$TRACK_LABEL&per_page=100" \
+              </dev/null |
+              jq -s --arg login "$BOT_LOGIN" 'add // [] | map(select(
+                .pull_request == null and .user.login == $login))' \
+              >"$RUNNER_TEMP/issues.json"
+          fi
           cut -d' ' -f1 "$RUNNER_TEMP/bases.txt" | sort -u \
             >"$RUNNER_TEMP/tips.txt"
           while read -r tip; do
@@ -261,7 +279,16 @@ jobs:
                     "upstream (#$base_number) without merging. Rebuild" \
                     "$head_ref on upstream main." ;;
               esac
-              echo "$base $base_number" >>"$RUNNER_TEMP/built-on.txt"
+              issue=$(jq -r \
+                --arg mark "<!-- fork-upstream-track $base $base_number -->" \
+                'map(select((.body // "") | startswith($mark)))
+                  | sort_by(.number) | last | .number // empty' \
+                "$RUNNER_TEMP/issues.json")
+              [[ $issue =~ ^[0-9]+$ ]] ||
+                stop "$base, which $head_ref is built on, has no tracking" \
+                  "issue here yet. Run Fork upstream link, then name the" \
+                  "issue in the description."
+              echo "$base $base_number $issue" >>"$RUNNER_TEMP/built-on.txt"
             done <"$RUNNER_TEMP/bases.txt"
             [ "$offered" = yes ] ||
               stop "$head_ref is built on$names, which has not been offered" \
@@ -282,13 +309,35 @@ jobs:
               "'AI disclosure:' followed by the disclosure."
 
           # Upstream's readers must be told that the pull request carries
-          # another one's commits.
-          while read -r base base_number; do
-            grep -Eq "(^|[^0-9A-Za-z/])#$base_number([^0-9]|\$)" \
+          # another one's commits. The description here names the group by
+          # its tracking issue: upstream's own number, written here, would
+          # link to upstream and show there as a mention.
+          while read -r base base_number issue; do
+            grep -Eq "(^|[^0-9A-Za-z/])#$issue([^0-9]|\$)" \
               "$RUNNER_TEMP/visible.md" ||
-              stop "The description must say that this builds on" \
-                "#$base_number ($base): upstream will show its commits here."
+              stop "The description must say that this builds on #$issue," \
+                "the tracking issue for $base: upstream will show its" \
+                "commits here. The link carries upstream's number instead."
           done <"$RUNNER_TEMP/built-on.txt"
+
+          # The description as upstream gets it: each tracking issue's
+          # number becomes the number of the pull request it tracks.
+          perl -e '
+            my ($map, $in) = @ARGV;
+            my %upstream;
+            open my $m, "<", $map or die "$map: $!";
+            while (<$m>) {
+              my (undef, $number, $issue) = split;
+              $upstream{$issue} = $number;
+            }
+            open my $b, "<", $in or die "$in: $!";
+            local $/;
+            my $text = <$b>;
+            $text =~ s{(?<![0-9A-Za-z/])#(\d+)(?!\d)}
+              {"#" . ($upstream{$1} // $1)}ge;
+            print $text;
+          ' "$RUNNER_TEMP/built-on.txt" "$RUNNER_TEMP/body.md" \
+            >"$RUNNER_TEMP/upstream-body.md"
 
           # Commits stay free of tool attribution; disclosure lives in the
           # text. Search a file: `grep -q` in a pipeline can end `git log`
@@ -302,7 +351,8 @@ jobs:
           # The link opens upstream's "Open a pull request" page with the
           # title and description filled in. Everything is percent-encoded.
           enc_title=$(jq -rn --arg v "$title" '$v | @uri')
-          enc_body=$(jq -rRs 'sub("[\r\n]+$"; "") | @uri' "$RUNNER_TEMP/body.md")
+          enc_body=$(jq -rRs 'sub("[\r\n]+$"; "") | @uri' \
+            "$RUNNER_TEMP/upstream-body.md")
           # Nothing that could end a Markdown link or start a new query
           # parameter may be left unencoded, whatever jq version runs this.
           [[ $enc_title$enc_body =~ ^[A-Za-z0-9%._~-]*$ ]] ||
@@ -345,10 +395,17 @@ jobs:
               echo "The list includes the commits of the group this branch" \
                 "is built on, which upstream is still reviewing:"
               echo
+              while read -r base base_number issue; do
+                echo "- \`$base\`, tracked in #$issue"
+              done <"$RUNNER_TEMP/built-on.txt"
+              echo
               # In code, so that GitHub adds no mention to upstream's page.
-              while read -r base base_number; do
-                echo "- \`$base\`, offered upstream as" \
-                  "\`$UPSTREAM_REPO#$base_number\`"
+              echo "The description in the link names upstream's pull" \
+                "requests, not the issues here. If you paste the" \
+                "description by hand, change:"
+              echo
+              while read -r base base_number issue; do
+                echo "- \`#$issue\` to \`#$base_number\`"
               done <"$RUNNER_TEMP/built-on.txt"
               echo
               echo "New in this branch:"
