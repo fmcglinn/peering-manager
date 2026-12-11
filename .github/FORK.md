@@ -142,16 +142,19 @@ the open issues with that label are what upstream has not merged yet.
 
 The issue is the one place here that links to the upstream pull request. The
 workflow keeps a comment on the `up/` pull request, and on each `review/`
-pull request for the group, that gives the state and points at the issue. A
+pull request for the group, that gives the state and points at the issue.
+Where there is no issue, because upstream merged before one was opened, the
+comment names the upstream pull request in code formatting. A
 `review/` pull request gets it on the daily run while open, and as soon as it
 merges. Until the upstream pull request exists, nothing is posted.
 
 GitHub adds a "mentioned this pull request" entry to upstream's pull request
 for every pull request, issue or comment here that links to it. Keeping the
-link in the issue keeps that to one entry. For the same reason, do not write
-upstream's number as `#N` in a description or comment here: a number this
-fork does not have resolves to upstream's and links to it. Name the tracking
-issue instead.
+link in the issue keeps that to one entry for anything offered from now on;
+entries made earlier stay. For the same reason, do not write the number of
+an upstream pull request as `#N` in a description or comment here: a number
+this fork does not have resolves to upstream's and links to it. Name its
+tracking issue instead.
 
 The issues are opened and updated on the daily run and on a run by hand, not
 when a `review/` pull request merges. The workflow finds them by the label
@@ -199,6 +202,12 @@ group has merged and the branch is rebased. There are two ways to offer it:
 
   The tracking issue for a group appears on the first run of `Fork upstream
   link` after the group is offered: the next daily run, or a run by hand.
+
+  Every `#N` in the description that is the number of such a tracking issue
+  is replaced. Do not put a closing keyword such as `Fixes` or `Closes`
+  before it: merging the pull request here would close the tracking issue.
+  If an upstream issue the description refers to has the same number as one
+  of those tracking issues, write the description for upstream by hand.
 - **Once the group has merged upstream.** Do not use the link. When the group
   has merged, rebase the branch onto upstream's `main` and force-push it (the
   `up/**` ruleset needs a deliberate bypass). The branch has no upstream pull
