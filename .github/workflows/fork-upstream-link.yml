@@ -8,7 +8,16 @@
 # the `up/` pull request here, and on each `review/` pull request for the
 # same group, naming the upstream pull request and its state.
 #
+# It also keeps one issue here for each upstream pull request that is open,
+# and closes it when upstream merges or closes the pull request. The open
+# issues with the tracking label are what upstream has not dealt with yet.
+# When a group that a branch is built on is merged or closed upstream, the
+# issue for that branch gets a comment saying the branch must be rebased.
+#
 # Upstream is only read, with the default token. Nothing is written there.
+# GitHub itself adds a "mentioned this pull request" entry to upstream's
+# pull request when a comment here links to it. The issues name the upstream
+# pull request in code formatting, which GitHub does not turn into a link.
 #
 # The job does nothing unless the repository variable FORK_UPSTREAM_REPO is
 # set (for example `owner/name`), so it stays inert anywhere else.
@@ -17,7 +26,7 @@
 # requests reach the shell through `env:` or files, never by interpolation
 # into a script.
 #
-# Only `run:` steps with the runner's own gh and jq: no actions to pin.
+# Only `run:` steps with the runner's own git, gh and jq: no actions to pin.
 name: Fork upstream link
 
 on:
@@ -54,6 +63,8 @@ jobs:
     permissions:
       # To list pull requests here and keep the link comment on them.
       pull-requests: write
+      # To keep the tracking issues and their label.
+      issues: write
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_REPO: ${{ vars.FORK_UPSTREAM_REPO }}
@@ -63,6 +74,7 @@ jobs:
       BASE: main
       BOT_LOGIN: github-actions[bot]
       MARK: "<!-- fork-upstream-link -->"
+      TRACK_LABEL: upstream-tracking
     steps:
       - name: Link pull requests to their upstream pull request
         shell: bash
@@ -104,11 +116,16 @@ jobs:
                 -f state=all -f per_page=100 -f head="$owner:$1" \
                 --jq 'sort_by(.number) | last // empty
                   | "\(.number)\t\(if .merged_at then "merged"
-                      else .state end)\t\(.html_url)"' >"$cache.part" </dev/null
+                      else .state end)\t\(.html_url)\t\(.title
+                      | gsub("[[:cntrl:]]"; " "))"' >"$cache.part" </dev/null
               mv "$cache.part" "$cache"
             fi
             cat "$cache"
           }
+
+          # One line for each group pull request whose branch has an
+          # upstream pull request, for the tracking step.
+          : >"$RUNNER_TEMP/tracked.tsv"
 
           summary "| Pull request | Group | Upstream | Comment |"
           summary "|---|---|---|---|"
@@ -144,7 +161,7 @@ jobs:
               summary "| #$number | \`$group\` | none yet | |"
               continue
             fi
-            IFS=$'\t' read -r up_number up_state up_url <<<"$found"
+            IFS=$'\t' read -r up_number up_state up_url up_title <<<"$found"
             [[ $up_number =~ ^[0-9]+$ ]] || {
               summary "| #$number | \`$group\` | unexpected reply | |"
               continue
@@ -154,6 +171,11 @@ jobs:
               continue
             }
             linked=$((linked + 1))
+            if [[ $head == up/* ]]; then
+              printf '%s\t%s\t%s\t%s\t%s\n' "$group" "$number" \
+                "$up_number" "$up_state" "$up_title" \
+                >>"$RUNNER_TEMP/tracked.tsv"
+            fi
 
             {
               echo "$MARK"
@@ -196,3 +218,258 @@ jobs:
 
           summary ""
           summary "Linked $linked pull requests."
+
+      # Not for a single merged `review/` pull request: the daily run and a
+      # run by hand look at every group.
+      - name: Keep an issue for each open upstream pull request
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+
+          repo=$GITHUB_REPOSITORY
+          summary() { printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
+          tracked=$RUNNER_TEMP/tracked.tsv
+
+          summary ""
+          if [ ! -s "$tracked" ]; then
+            summary "No upstream pull requests to track."
+            exit 0
+          fi
+
+          gh label create "$TRACK_LABEL" --repo "$repo" --force \
+            --color 5319e7 \
+            --description "Tracks a pull request that is open upstream" \
+            >/dev/null
+
+          # Which group branches is each one built on? A branch is built on
+          # a group when it contains that group's whole branch and upstream
+          # lacks those commits.
+          git init --quiet "$RUNNER_TEMP/work"
+          cd "$RUNNER_TEMP/work"
+          git fetch --quiet "https://github.com/$repo.git" \
+            '+refs/heads/up/*:refs/remotes/groups/up/*'
+          git fetch --quiet "https://github.com/$UPSTREAM_REPO.git" \
+            "refs/heads/main:refs/remotes/upstream/main"
+          git for-each-ref --format='%(refname)' refs/remotes/groups/ \
+            >"$RUNNER_TEMP/branches.txt"
+          within() { # is commit $1 an ancestor of commit $2?
+            local rc=0
+            git merge-base --is-ancestor "$1" "$2" || rc=$?
+            if [ "$rc" -gt 1 ]; then
+              printf '::error::Cannot compare %s with %s.\n' "$1" "$2"
+              exit 1
+            fi
+            return "$rc"
+          }
+          bases_of() { # the group branches that branch $1 is built on
+            local ref other tip
+            # A branch that is gone is built on nothing that can be seen.
+            git rev-parse --quiet --verify "refs/remotes/groups/$1" \
+              >/dev/null || return 0
+            tip=$(git rev-parse "refs/remotes/groups/$1")
+            while read -r ref; do
+              other=${ref#refs/remotes/groups/}
+              [ "$other" != "$1" ] || continue
+              # Another name for the same commit is not a group under it.
+              [ "$(git rev-parse "$ref")" != "$tip" ] || continue
+              ! within "$ref" upstream/main || continue
+              ! within "$ref" "refs/remotes/groups/$1" || echo "$other"
+            done <"$RUNNER_TEMP/branches.txt"
+          }
+          # Number and state of the upstream pull request from branch $1.
+          upstream_of() {
+            awk -F'\t' -v group="$1" \
+              '$1 == group { print $3 "\t" $4; exit }' "$tracked"
+          }
+
+          # Is another branch at the same commit as $1 offered upstream?
+          # Then that one is the group, and $1 is only another name for it.
+          offered_twin() {
+            local ref other tip
+            tip=$(git rev-parse "refs/remotes/groups/$1")
+            while read -r ref; do
+              other=${ref#refs/remotes/groups/}
+              [ "$other" != "$1" ] || continue
+              [ "$(git rev-parse "$ref")" = "$tip" ] || continue
+              [ -z "$(upstream_of "$other")" ] || return 0
+            done <"$RUNNER_TEMP/branches.txt"
+            return 1
+          }
+
+          # The issues this workflow opened, whatever their state.
+          gh api --paginate \
+            "repos/$repo/issues?state=all&labels=$TRACK_LABEL&per_page=100" \
+            </dev/null |
+            jq -s --arg login "$BOT_LOGIN" 'add // []
+              | map(select(.pull_request == null and .user.login == $login))' \
+            >"$RUNNER_TEMP/issues.json"
+
+          # Comments this workflow has made on issue $issue, by first line,
+          # so that each thing is said once.
+          load_said() {
+            gh api --paginate "repos/$repo/issues/$issue/comments" </dev/null |
+              jq -rs --arg login "$BOT_LOGIN" 'add // []
+                | map(select(.user.login == $login) | .body
+                  | split("\n")[0]) | .[]' >"$RUNNER_TEMP/said.txt"
+          }
+          say() { # marker, words of the text: comment once on issue $issue
+            local marker=$1
+            shift
+            grep -Fqx -- "$marker" "$RUNNER_TEMP/said.txt" && return
+            printf '%s\n%s\n' "$marker" "$*" >"$RUNNER_TEMP/say.md"
+            gh api --method POST "repos/$repo/issues/$issue/comments" \
+              -F body=@"$RUNNER_TEMP/say.md" >/dev/null </dev/null
+          }
+          finish() { # upstream state: say how it ended and close issue $issue
+            local reason
+            if [ "$1" = merged ]; then
+              say "<!-- fork-upstream-track-end merged -->" \
+                "Upstream merged its pull request."
+              reason=completed
+            else
+              say "<!-- fork-upstream-track-end closed -->" \
+                "Upstream closed its pull request without merging."
+              reason=not_planned
+            fi
+            gh api --method PATCH "repos/$repo/issues/$issue" \
+              -f state=closed -f state_reason="$reason" >/dev/null </dev/null
+          }
+
+          summary "| Group | Upstream | Issue |"
+          summary "|---|---|---|"
+          : >"$RUNNER_TEMP/handled.txt"
+          # The pull requests are listed newest first: the first line for a
+          # group is the one that counts.
+          cut -f1 "$tracked" | awk '!seen[$0]++' >"$RUNNER_TEMP/groups.txt"
+          while read -r group; do
+            IFS=$'\t' read -r up_number up_state <<<"$(upstream_of "$group")"
+            title=$(awk -F'\t' -v group="$group" \
+              '$1 == group { print $5; exit }' "$tracked")
+            here=$(awk -F'\t' -v group="$group" \
+              '$1 == group { printf "%s#%s", sep, $2; sep = ", " }' "$tracked")
+            # In a file first: a failure inside `<(...)` would go unnoticed.
+            bases_of "$group" >"$RUNNER_TEMP/bases.txt"
+
+            mark="<!-- fork-upstream-track $group $up_number -->"
+            {
+              echo "$mark"
+              echo "Tracks the pull request opened upstream from \`$group\`."
+              echo
+              echo "- Upstream: \`$UPSTREAM_REPO#$up_number\`, **$up_state**"
+              echo "- Here: $here"
+              while read -r base; do
+                IFS=$'\t' read -r base_number base_state \
+                  <<<"$(upstream_of "$base")"
+                if [ -n "$base_number" ]; then
+                  echo "- Built on \`$base\`:" \
+                    "\`$UPSTREAM_REPO#$base_number\`, **$base_state**"
+                elif ! offered_twin "$base"; then
+                  echo "- Built on \`$base\`: not offered upstream"
+                fi
+              done <"$RUNNER_TEMP/bases.txt"
+              echo
+              echo "\`Fork upstream link\` keeps this issue up to date and" \
+                "closes it when upstream merges or closes its pull request."
+            } >"$RUNNER_TEMP/issue.md"
+
+            jq --arg mark "$mark" 'map(select((.body // "")
+              | startswith($mark))) | sort_by(.number) | last // empty' \
+              "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/issue.json"
+
+            if [ ! -s "$RUNNER_TEMP/issue.json" ]; then
+              if [ "$up_state" != open ]; then
+                summary "| \`$group\` | #$up_number ($up_state) | none needed |"
+                continue
+              fi
+              # No `#` before the number: here it would point at this
+              # repository's own issue of that number.
+              issue=$(gh api --method POST "repos/$repo/issues" \
+                -f title="Upstream PR $up_number: ${title:0:200}" \
+                -F body=@"$RUNNER_TEMP/issue.md" \
+                -f "labels[]=$TRACK_LABEL" --jq .number </dev/null)
+              issue_state=open
+              action=opened
+            else
+              issue=$(jq -r .number "$RUNNER_TEMP/issue.json")
+              issue_state=$(jq -r .state "$RUNNER_TEMP/issue.json")
+              action=unchanged
+              if [ "$(jq -r '.body // ""' "$RUNNER_TEMP/issue.json")" != \
+                "$(cat "$RUNNER_TEMP/issue.md")" ]; then
+                gh api --method PATCH "repos/$repo/issues/$issue" \
+                  -F body=@"$RUNNER_TEMP/issue.md" >/dev/null </dev/null
+                action=updated
+              fi
+            fi
+            [[ $issue =~ ^[0-9]+$ ]] || {
+              summary "| \`$group\` | #$up_number ($up_state) |" \
+                "unexpected reply |"
+              continue
+            }
+            echo "$issue" >>"$RUNNER_TEMP/handled.txt"
+            load_said
+
+            # A group this branch is built on has been dealt with upstream,
+            # and this branch still carries its commits.
+            if [ "$up_state" = open ]; then
+              while read -r base; do
+                IFS=$'\t' read -r base_number base_state \
+                  <<<"$(upstream_of "$base")"
+                case $base_state in
+                  merged)
+                    say "<!-- fork-upstream-track-base $base merged -->" \
+                      "\`$base\` was merged upstream" \
+                      "(\`$UPSTREAM_REPO#$base_number\`). \`$group\` still" \
+                      "carries its commits, so upstream shows them in this" \
+                      "pull request as well. Rebase \`$group\` onto" \
+                      "upstream's \`main\`: see \"Building on a group under" \
+                      "review\" in \`.github/FORK.md\`." ;;
+                  closed)
+                    say "<!-- fork-upstream-track-base $base closed -->" \
+                      "\`$base\` was closed upstream without merging" \
+                      "(\`$UPSTREAM_REPO#$base_number\`). \`$group\` still" \
+                      "carries its commits. Decide whether \`$group\`" \
+                      "should carry them on its own or be rebuilt on" \
+                      "upstream's \`main\`." ;;
+                esac
+              done <"$RUNNER_TEMP/bases.txt"
+            fi
+
+            if [ "$up_state" = open ] && [ "$issue_state" != open ]; then
+              gh api --method PATCH "repos/$repo/issues/$issue" \
+                -f state=open >/dev/null </dev/null
+              action=reopened
+            elif [ "$up_state" != open ] && [ "$issue_state" = open ]; then
+              finish "$up_state"
+              action=closed
+            fi
+            summary "| \`$group\` | #$up_number ($up_state) | #$issue $action |"
+          done <"$RUNNER_TEMP/groups.txt"
+
+          # Open issues that nothing above accounted for: the pull request
+          # here is gone, or the branch has a newer upstream pull request.
+          # The first line of each names the upstream pull request it tracks.
+          jq -r '.[] | select(.state == "open")
+            | "\(.number)\t\(.body // "" | split("\n")[0])"' \
+            "$RUNNER_TEMP/issues.json" >"$RUNNER_TEMP/open.tsv"
+          marker='^<!-- fork-upstream-track (up/[A-Za-z0-9._/-]+) ([0-9]+) -->$'
+          while IFS=$'\t' read -r issue first; do
+            ! grep -Fqx -- "$issue" "$RUNNER_TEMP/handled.txt" || continue
+            if ! [[ $first =~ $marker ]]; then
+              summary "| | | #$issue: first line not understood |"
+              continue
+            fi
+            group=${BASH_REMATCH[1]}
+            up_number=${BASH_REMATCH[2]}
+            up_state=$(gh api "repos/$UPSTREAM_REPO/pulls/$up_number" \
+              --jq 'if .merged_at then "merged" else .state end' </dev/null)
+            if [ "$up_state" = open ]; then
+              action="left open: still open upstream"
+            else
+              load_said
+              finish "$up_state"
+              action=closed
+            fi
+            summary "| \`$group\` | #$up_number ($up_state) | #$issue $action |"
+          done <"$RUNNER_TEMP/open.tsv"
