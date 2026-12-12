@@ -40,6 +40,8 @@ jobs:
         run: uv sync --only-dev
       - name: Run Ruff formatter
         run: uv run ruff format --check --diff
+      - name: Run Ruff linter
+        run: uv run ruff check
 
   tests:
     runs-on: ubuntu-latest
