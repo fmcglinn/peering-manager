@@ -12,7 +12,7 @@ def is_ruleset(data):
     """
     Determine whether the given dictionary looks like a rule set.
     """
-    return isinstance(data, dict) and len(data) == 1 and next(iter(data.keys())) in (AND, OR)
+    return isinstance(data, dict) and len(data) == 1 and str(next(iter(data.keys()))).lower() in (AND, OR)
 
 
 class Condition:
@@ -138,9 +138,18 @@ class ConditionSet:
         self.logic = logic.lower()
 
         # Compile the set of Conditions
-        self.conditions = [
-            ConditionSet(rule) if is_ruleset(rule) else Condition(**rule) for rule in ruleset[self.logic]
-        ]
+        self.conditions = []
+        for rule in ruleset[logic]:
+            if is_ruleset(rule):
+                self.conditions.append(ConditionSet(rule))
+                continue
+            if not isinstance(rule, dict):
+                raise ValueError(f"Condition must be a dictionary, not {type(rule)}.")
+            if missing := {"attr", "value"} - rule.keys():
+                raise ValueError(f"Condition is missing required key(s): {', '.join(sorted(missing))}")
+            if unknown := rule.keys() - {"attr", "value", "op", "negate"}:
+                raise ValueError(f"Condition has unknown key(s): {', '.join(sorted(unknown))}")
+            self.conditions.append(Condition(**rule))
 
     def eval(self, data):
         """
